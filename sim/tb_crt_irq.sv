@@ -8,8 +8,9 @@
 // io/pic.c pic_setirq):
 //
 //   * any write to 0x64 arms the one-shot (gdc.vsyncint = 1);
-//   * the start of vblank (screenvsync) consumes the arm and delivers
-//     IRQ2 -- vector 0x0A (master PIC ICW2 base 0x08 + IR2);
+//   * the start of the VSync pulse (rev107 screenvsyncrise, VFP lines
+//     into vblank) consumes the arm and delivers IRQ2 -- vector 0x0A
+//     (master PIC ICW2 base 0x08 + IR2);
 //   * a serviced request is CONSUMED: no second interrupt until the next
 //     0x64 write;
 //   * a request still pending at the end of vblank (screendisp -- masked,
@@ -284,7 +285,9 @@ module tb_crt_irq;
         // =========================================================
         iow(16'h0002, 8'hFB);   // IMR: unmask IRQ2 only
         iow(16'h0064, 8'h00);   // np21w gdc_o64: vsyncint = 1
-        @(posedge vid_vb);      // screenvsync
+        @(posedge vid_vb);      // screenvsync: vblank, but not yet the pulse
+        want_no_int("A: quiet through VFP", 8000);   // VFP 7 lines ~11.9k clk
+        @(posedge vid_vs);      // screenvsyncrise
         wait_int(4000, got);
         wantb("A: IRQ2 delivered at vblank", got, 1'b1);
         inta_cycle(vec);
@@ -298,7 +301,7 @@ module tb_crt_irq;
         // =========================================================
         @(negedge vid_vb);                 // display restarts
         want_no_int("B: quiet until next vblank", 4000);
-        @(posedge vid_vb);                 // screenvsync again
+        @(posedge vid_vs);                 // screenvsyncrise again
         want_no_int("B: service consumed the arm", 20000);
 
         // =========================================================
@@ -306,7 +309,7 @@ module tb_crt_irq;
         // =========================================================
         iow(16'h0064, 8'h00);
         @(negedge vid_vb);
-        @(posedge vid_vb);
+        @(posedge vid_vs);
         wait_int(4000, got);
         wantb("C: re-arm delivers next frame", got, 1'b1);
         inta_cycle(vec);
@@ -321,12 +324,12 @@ module tb_crt_irq;
         // =========================================================
         iow(16'h0002, 8'hFF);   // mask everything
         iow(16'h0064, 8'h00);   // arm
-        @(posedge vid_vb);      // the masked edge: crt_pend latches
+        @(posedge vid_vs);      // the masked edge: crt_pend latches
         want_no_int("D: masked edge stays quiet", 4000);
         @(negedge vid_vb);      // screendisp: cancel + re-arm
         iow(16'h0002, 8'hFB);   // unmask mid-display
         want_no_int("D: unmask after cancel stays quiet", 20000);
-        @(posedge vid_vb);      // the retry's screenvsync
+        @(posedge vid_vs);      // the retry's screenvsyncrise
         wait_int(4000, got);
         wantb("D: retry lands next vblank", got, 1'b1);
         inta_cycle(vec);
