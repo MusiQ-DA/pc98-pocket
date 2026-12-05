@@ -38,7 +38,7 @@ module tb_draw_boot;
     pc98_gdc #(.MASTER(0)) gs (
         .clk(clk), .reset(reset),
         .cs(cs_s), .a1(a1_s), .io_read_n(io_read_n), .io_write_n(io_write_n),
-        .data_in(data_in), .data_out(dout_s), .hblank(1'b0), .vblank(1'b0),
+        .data_in(data_in), .data_out(dout_s), .hblank(1'b0), .vsync(1'b0),
         .disp_on(s_disp_on), .pitch(s_pitch), .part_sad(s_sad), .part_len(s_len),
         .part_pbyte(), .part_bend(), .line_rep(), .vlines(), .vbp(),
         .cursor_addr(s_caddr), .cursor_dot(), .cursor_en(), .cursor_blink_en(),
@@ -48,7 +48,7 @@ module tb_draw_boot;
     pc98_gdc #(.MASTER(1)) gm (
         .clk(clk), .reset(reset),
         .cs(cs_m), .a1(a1_m), .io_read_n(io_read_n), .io_write_n(io_write_n),
-        .data_in(data_in), .data_out(dout_m), .hblank(1'b0), .vblank(1'b0),
+        .data_in(data_in), .data_out(dout_m), .hblank(1'b0), .vsync(1'b0),
         .disp_on(m_disp_on), .pitch(m_pitch), .part_sad(m_sad), .part_len(m_len),
         .part_pbyte(), .part_bend(), .line_rep(), .vlines(), .vbp(),
         .cursor_addr(m_caddr), .cursor_dot(), .cursor_en(m_cen),

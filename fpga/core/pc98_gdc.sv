@@ -69,13 +69,14 @@ module pc98_gdc #(
     output wire [7:0]  data_out,
 
     // ---- what the raster is doing (status bits 6 and 5) --------------------
-    // Bit 5 is np21w's gdc.vsync flag, which is NOT the sync pulse: pccore.c
-    // sets it in screenvsync (end of the last display line) and clears it in
-    // screendisp (start of the first) -- the whole vertical non-display
-    // interval, i.e. vblank. The BIOS's "wait low / wait high" retrace polls
-    // read exactly that.
+    // Bit 5 is the vertical SYNC PULSE (VFP 7 / VS 8 / VBP 25 lines at
+    // 24 kHz), not the whole non-display interval: np21w rev107 pccore.c
+    // sets gdc.vsync in screenvsyncrise and clears it in screenvsyncfall,
+    // after SimK's VSIRRCHK survey of 20+ machines (np21w docs/vsync.html:
+    // the bit is low for ~98.2% of the frame on hardware; rev106 and this
+    // core before it held it through all of vblank, 91%).
     input  wire        hblank,
-    input  wire        vblank,
+    input  wire        vsync,
 
     // ---- what the display side of the core needs ---------------------------
     output wire        disp_on,       // START seen, STOP not
@@ -554,8 +555,7 @@ module pc98_gdc #(
     // keeping bit 7 and queueing three bytes for LPRD -- answers a question
     // the hardware should not be asking.
     // np21w gdc_i60/gdc_ia0: 0x80 always, 0x40 hblank, 0x20 vsync (the
-    // whole non-display interval -- pccore.c sets gdc.vsync at screenvsync
-    // and clears it at screendisp), 0x04 FIFO empty, 0x02 FIFO full,
+    // sync pulse only -- rev107 pccore.c screenvsyncrise/fall), 0x04 FIFO empty, 0x02 FIFO full,
     // 0x01 data ready, and on the SLAVE 0x08 while a raster op runs
     // (gdc.s_drawing; the master's `| m_drawing` is commented out in
     // np21w). Bit 1 stays 0: np21w's cnt >= GDCCMD_MAX(32) needs a 32-byte
@@ -573,7 +573,7 @@ module pc98_gdc #(
     // would ever satisfy (see the history above the status word).
     wire drdy = (rb_snd != 3'd0);
     wire drawing = ~MASTER & (draw_pending | draw_busy_r);
-    wire [7:0] status = {1'b0, hblank, vblank, 1'b0, drawing,
+    wire [7:0] status = {1'b0, hblank, vsync, 1'b0, drawing,
                          fifo_empty, 1'b0, drdy};
 
     // The data port (0x62, a1=1) returns and pops one read-back byte per

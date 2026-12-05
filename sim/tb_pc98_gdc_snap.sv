@@ -60,7 +60,7 @@ module tb_pc98_gdc_snap;
         .clk(clk), .reset(reset),
         .cs(cs), .a1(a1), .io_read_n(io_read_n), .io_write_n(io_write_n),
         .data_in(data_in), .data_out(data_out),
-        .hblank(1'b0), .vblank(1'b0),
+        .hblank(1'b0), .vsync(1'b0),
         .disp_on(disp_on), .pitch(pitch),
         .part_sad(part_sad), .part_len(part_len), .part_pbyte(part_pbyte),
         .part_bend(part_bend), .cursor_addr(cursor_addr),

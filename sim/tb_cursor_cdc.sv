@@ -45,7 +45,7 @@ module tb_cursor_cdc;
         .clk(clk), .reset(reset),
         .cs(cs), .a1(a1), .io_read_n(1'b1), .io_write_n(io_write_n),
         .data_in(data_in), .data_out(data_out),
-        .hblank(hblank), .vblank(vsync_in),
+        .hblank(hblank), .vsync(vsync_in),
         .disp_on(disp_on), .pitch(pitch),
         .part_sad(part_sad), .part_len(part_len),
         .part_pbyte(), .part_bend(part_bend), .line_rep(), .vlines(), .vbp(),

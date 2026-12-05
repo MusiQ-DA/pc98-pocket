@@ -853,8 +853,8 @@ module PERIPHERALS #(
     // pccore.c screenvsync/screendisp, io/pic.c pic_setirq):
     //
     //   * any write to 0x64 ARMS (gdc_o64: gdc.vsyncint = 1);
-    //   * screenvsync -- the start of vblank, the END of the last display
-    //     line -- consumes the arm and delivers IRQ2 (pic_setirq(2));
+    //   * screenvsyncrise -- the START OF THE SYNC PULSE, VFP lines into
+    //     vblank -- consumes the arm and delivers IRQ2 (pic_setirq(2));
     //   * if the request is STILL PENDING at screendisp (masked, or the CPU
     //     never took it) the request is cancelled and the arm is restored --
     //     the shot retries next frame;
@@ -875,18 +875,23 @@ module PERIPHERALS #(
     // screendisp, and the only way to cancel a latched request here is the
     // external_irr_clear port the timer's IRR0 quirk already uses.
     //
-    // The edge source is VBLANK, not the sync pulse: np21w pccore.c's
-    // screenvsync -- where gdc.vsync sets and the armed request is delivered
-    // -- runs at the END of the last display line, and screendisp clears it
-    // at the top of the frame. Both the status bit and the IRQ therefore
-    // ride the whole non-display interval.
+    // The IRQ edge is the SYNC PULSE's leading edge, np21w rev107's
+    // screenvsyncrise (default build, GDC_VSYNC_IRQ_ON_FALL 0) -- the
+    // VSIRRCHK survey (np21w docs/vsync.html) found IRQ2 at the start of
+    // VSync on nearly every machine (Xa10/Xe10 fire at its end). rev106 and
+    // this core before it fired at the start of vblank, 7 lines early. The
+    // cancel still rides vblank's end: screendisp is unchanged.
     logic vs_irq_s1 = 1'b0, vs_irq_s2 = 1'b0, vs_irq_s3 = 1'b0;
+    logic vp_irq_s1 = 1'b0, vp_irq_s2 = 1'b0, vp_irq_s3 = 1'b0;
     always_ff @(posedge clock) begin
         vs_irq_s1 <= pc98_vb;
         vs_irq_s2 <= vs_irq_s1;
         vs_irq_s3 <= vs_irq_s2;
+        vp_irq_s1 <= pc98_vs;
+        vp_irq_s2 <= vp_irq_s1;
+        vp_irq_s3 <= vp_irq_s2;
     end
-    wire crt_vsync_edge = vs_irq_s2 & ~vs_irq_s3;   // vblank IN: screenvsync
+    wire crt_vsync_edge = vp_irq_s2 & ~vp_irq_s3;   // pulse IN: screenvsyncrise
     wire crt_dispe_edge = ~vs_irq_s2 & vs_irq_s3;   // vblank OUT: screendisp
 
     wire gdc_arm_w = pc98_io_exact & ~io_write_n & (address[7:0] == 8'h64);
@@ -951,8 +956,8 @@ module PERIPHERALS #(
     //
     // uPD7220 status: [7] light pen, [6] HBLANK, [5] VSYNC, [4] DMA execute,
     // [3] drawing, [2] FIFO empty, [1] FIFO full, [0] data ready. Bit 5 is
-    // np21w's gdc.vsync flag -- the WHOLE non-display interval, so the input
-    // is vblank (pc98_vb), not the sync pulse.
+    // np21w rev107's gdc.vsync flag -- the sync pulse (pc98_vs) only, see
+    // pc98_gdc's port comment; gdc_vb_q stays for the frame-edge latches.
     //
     // Crossing into the chipset clock: two flops, because a status bit read one
     // cycle stale is a status bit, and a metastable one is a coin toss.
@@ -961,6 +966,7 @@ module PERIPHERALS #(
         gdc_vs_s1 <= pc98_vb;  gdc_vb_q <= gdc_vs_s1;
         gdc_hb_s1 <= pc98_hb;  gdc_hb_q <= gdc_hb_s1;
     end
+    wire gdc_vp_q = vp_irq_s2;   // sync pulse, already two flops deep
     // THE MOCK IS GONE. pc98_gdc is the real command and parameter interface --
     // see docs/PC98_GDC_DESIGN.md for what it does and does not implement, and
     // the module header for the two things np21w's enum would have got wrong.
@@ -1038,7 +1044,7 @@ module PERIPHERALS #(
         .cs(gdc_m_cs), .a1(address[1]),
         .io_read_n(io_read_n), .io_write_n(io_write_n),
         .data_in(internal_data_bus), .data_out(gdc_m_dout),
-        .hblank(gdc_hb_q), .vblank(gdc_vb_q),
+        .hblank(gdc_hb_q), .vsync(gdc_vp_q),
         .disp_on(gdc_m_disp_on), .pitch(gdc_m_pitch),
         .part_sad(gdc_m_sad), .part_len(gdc_m_len),
         .part_pbyte(),
@@ -1059,7 +1065,7 @@ module PERIPHERALS #(
         .cs(gdc_s_cs), .a1(address[1]),
         .io_read_n(io_read_n), .io_write_n(io_write_n),
         .data_in(internal_data_bus), .data_out(gdc_s_dout),
-        .hblank(gdc_hb_q), .vblank(gdc_vb_q),
+        .hblank(gdc_hb_q), .vsync(gdc_vp_q),
         .disp_on(gdc_s_disp_on), .pitch(gdc_s_pitch),
         .part_sad(gdc_s_sad), .part_len(gdc_s_len),
         .part_pbyte(gdc_s_pbyte),
