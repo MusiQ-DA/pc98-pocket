@@ -298,19 +298,21 @@ if( use_adpcm==1 ) begin: gen_adpcm
         // FULLFM (gen_hires_acc, all six FM channels) something else owns
         // fm_snd and every FM slot, so the ADPCM voices are mixed here.
         // This used to be a second jt10_acc (FULLFM 0, rl 00) whose only
-        // live work was injecting adpcmA x6 / adpcmB >>1 into one slot per
+        // live work was injecting adpcmA / adpcmB >>1 into one slot per
         // sample through a 16-bit limiting accumulator. adpcmA_l/B_l are
         // already one per-sample sum each, so the same value is a scale and
         // a clamp -- without the accumulator's registers, freed for fit
         // (the design sits at 99% of the ALMs and was failing timing).
-        wire signed [18:0] ad_l = {adpcmA_l, 2'b0} + {adpcmA_l[15], adpcmA_l, 1'b0}
-                                + {{4{adpcmB_l[15]}}, adpcmB_l[15:1]};
-        wire signed [18:0] ad_r = {adpcmA_r, 2'b0} + {adpcmA_r[15], adpcmA_r, 1'b0}
-                                + {{4{adpcmB_r[15]}}, adpcmB_r[15:1]};
-        assign adpcm_snd_l = (ad_l[18:15] == 4'b0000 || ad_l[18:15] == 4'b1111) ? ad_l[15:0]
-                           : {ad_l[18], {15{~ad_l[18]}}};
-        assign adpcm_snd_r = (ad_r[18:15] == 4'b0000 || ad_r[18:15] == 4'b1111) ? ad_r[15:0]
-                           : {ad_r[18], {15{~ad_r[18]}}};
+        // ADPCM-A (the rhythm) is x12: np21w rev107's default vol_rhythm
+        // 128 (pccore.c np2cfg; rev106 was 64, x6 here), WAV x1.0.
+        wire signed [19:0] ad_l = {adpcmA_l, 3'b0} + {adpcmA_l[15], adpcmA_l, 2'b0}
+                                + {{5{adpcmB_l[15]}}, adpcmB_l[15:1]};
+        wire signed [19:0] ad_r = {adpcmA_r, 3'b0} + {adpcmA_r[15], adpcmA_r, 2'b0}
+                                + {{5{adpcmB_r[15]}}, adpcmB_r[15:1]};
+        assign adpcm_snd_l = (ad_l[19:15] == 5'b00000 || ad_l[19:15] == 5'b11111) ? ad_l[15:0]
+                           : {ad_l[19], {15{~ad_l[19]}}};
+        assign adpcm_snd_r = (ad_r[19:15] == 5'b00000 || ad_r[19:15] == 5'b11111) ? ad_r[15:0]
+                           : {ad_r[19], {15{~ad_r[19]}}};
     end
 end else begin : gen_adpcm_no
     assign adpcmA_l     = 'd0;
