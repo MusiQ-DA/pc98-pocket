@@ -203,11 +203,25 @@ module tb_fdd_rot;
         for (int i = 0; i < 6; i++) rd(5, b);
     endtask
 
-    task automatic read_id(output real ms, output logic [7:0] st0, output logic [7:0] rr);
+    // RECALIBRATE unit u, then SENSE INTERRUPT STATUS; ms to the interrupt.
+    task automatic recal(input [7:0] u, output real ms, output logic [7:0] st0);
         logic [7:0] b;
         longint t0;
         int guard;
-        wr(5, 8'h4A); wr(5, 8'h00);
+        wr(5, 8'h07); wr(5, u);
+        t0 = cyc;
+        guard = 0;
+        while (!fd_irq && guard < 400_000_000) begin @(negedge clk); guard++; end
+        ms = real'(cyc - t0) / CLK_MS;
+        wr(5, 8'h08); rd(5, st0); rd(5, b);
+    endtask
+
+    task automatic read_id(output real ms, output logic [7:0] st0, output logic [7:0] rr,
+                           input logic [7:0] op = 8'h4A);
+        logic [7:0] b;
+        longint t0;
+        int guard;
+        wr(5, op); wr(5, 8'h00);
         t0 = cyc;
         guard = 0;
         while (!fd_irq && guard < 400_000_000) begin @(negedge clk); guard++; end
@@ -278,6 +292,28 @@ module tb_fdd_rot;
                   rr == u_floppy.rot_slot + 1 && rr >= 1 && rr <= 8, rr);
         end
 
+        // ---- ND/MA after two index pulses ------------------------------------
+        for (int k = 0; k < 2; k++) begin
+            repeat (k * 1_700_000 + 99) @(negedge clk);
+            read_id(ms, st0, rr, 8'h0A);    // FM READ ID of MFM media
+            check("FM READ ID fails IC0", (st0 & 8'hC0) == 8'h40, st0);
+            check("  ...after 2 index pulses [166.7, 333.3] ms",
+                  ms >= REV_MS - 0.1 && ms <= 2 * REV_MS + 0.1, ms);
+        end
+        read_n(8'd9, 1, ms, st0);           // R=9 > spt=8
+        check("READ DATA R=9 fails IC0", (st0 & 8'hC0) == 8'h40, st0);
+        check("  ...after 2 index pulses [166.7, 333.3] ms",
+              ms >= REV_MS - 0.1 && ms <= 2 * REV_MS + 0.1, ms);
+
+        // ---- RECALIBRATE of an absent unit walks 77 steps -------------------
+        wr(7, 8'h00);                       // data rate 0: 1 ms SRT units
+        wr(5, 8'h03); wr(5, 8'hBF); wr(5, 8'h32);   // SPECIFY SRT=B (5 ms)
+        recal(8'h02, ms, st0);
+        check("recal unit 2 ends SE|EC|IC0 (0x72)", st0 == 8'h72, st0);
+        check("  ...after 77 x 5 ms steps (~385 ms)", ms > 380.0 && ms < 392.0, ms);
+        recal(8'h00, ms, st0);
+        check("recal unit 0 (at track 0) is quick", ms < 6.0, ms);
+
         // ---- FDD Turbo: the old fast path -----------------------------------
         turbo = 1'b1;
         for (int k = 0; k < 3; k++) begin
@@ -289,6 +325,12 @@ module tb_fdd_rot;
         end
         read_id(ms, st0, rr);
         check("turbo READ ID after the fixed wait (< 0.05 ms)", ms < 0.05, ms);
+        read_id(ms, st0, rr, 8'h0A);
+        check("turbo FM READ ID fails at once", (st0 & 8'hC0) == 8'h40 && ms < 0.05, ms);
+        read_n(8'd9, 1, ms, st0);
+        check("turbo READ DATA R=9 fails at once", (st0 & 8'hC0) == 8'h40 && ms < 0.05, ms);
+        recal(8'h03, ms, st0);
+        check("turbo recal unit 3: one (1/8) step, as before", st0 == 8'h73 && ms < 2.0, ms);
 
         if (errors == 0) $display("PASS tb_fdd_rot");
         else             $display("FAILED tb_fdd_rot: %0d", errors);

@@ -675,7 +675,9 @@ jobs:
           # floppy.v's rotation model at the real clk_chipset rate: 8
           # consecutive sectors one slot apart, single reads that wait for
           # their sector, a slow fill that does not cost a revolution, READ
-          # ID at the next header -- and FDD Turbo keeping the old fast path.
+          # ID at the next header, ND/MA after two index pulses, 77-step
+          # recalibrate of an absent unit -- and FDD Turbo keeping the old
+          # fast path.
           verilator --binary --timing -Wno-fatal --top-module tb_fdd_rot \
             -Isim $S/common/floppy.v $S/common/simple_fifo.v \
             sim/tb_fdd_dma_model.sv sim/tb_fdd_rot.sv -o rot --Mdir obj_fddrot

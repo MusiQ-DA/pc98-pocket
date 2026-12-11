@@ -273,6 +273,7 @@ always @(posedge clk) begin
 	else if(cmd_read_write_ok_at_start)                                         datareg_ready <= 1'b0;
 	else if(cmd_read_id_ok_at_start)                                            datareg_ready <= 1'b0;
 	else if(cmd_format_ok_at_start)                                             datareg_ready <= 1'b0;
+	else if(err_delay_start)                                                    datareg_ready <= 1'b0;
 
 	else if(execute_ndma && state == S_WAIT_FOR_EMPTY_READ_FIFO && ndma_read)   datareg_ready <= 1'b0;
 	else if(execute_ndma && state == S_WAIT_FOR_EMPTY_READ_FIFO && ~fifo_empty && rot_data_ok) datareg_ready <= 1'b1;
@@ -586,7 +587,38 @@ wire cmd_notready_at_start = cmd_read_write_notready_at_start || cmd_read_id_not
 // and the CPU ran into the zeroed memory above it.
 wire cmd_read_id_fm_at_start = cmd_read_id_start && ~not_ready && ~cmd_read_id_hang_at_start && ~command[6];
 
-wire enter_result_phase =
+// ---- "no ID found" takes two index pulses (FDD Turbo off) ----------------
+//
+// A real 765 that cannot find the address mark / sector it was asked for
+// gives up only after the index hole has passed twice: ND/MA arrives
+// 1..2 revolutions (167..333 ms at 360 rpm) after the command, not at once.
+// The PC-98 boot path hits this on every drive probe: INT 1Bh AH=2Ah is an FM
+// READ ID of the MFM disk, and the 2HD/2DD format probe reads with the wrong
+// N. The reply and reply_left are loaded at the start exactly as before; only
+// the result phase (RQM/DIO) and the interrupt are held until the second
+// index edge of the rotation model. FDD Turbo answers at once, as before.
+wire err_delay_start = ~turbo && (cmd_read_id_fm_at_start ||
+	(cmd_read_write_start && cmd_read_write_incorrect_sector_at_start && ~cmd_read_write_incorrect_head_at_start));
+wire rot_index = rot_edge && rot_slot_next == 8'd0;
+reg       err_wait;
+reg       err_idx1;
+wire      err_fire = err_wait && err_idx1 && rot_index;
+always @(posedge clk) begin
+	if(~rst_n | sw_reset) begin
+		err_wait <= 1'b0;
+		err_idx1 <= 1'b0;
+	end
+	else if(err_delay_start) begin
+		err_wait <= 1'b1;
+		err_idx1 <= 1'b0;
+	end
+	else if(err_fire)
+		err_wait <= 1'b0;
+	else if(err_wait && rot_index)
+		err_idx1 <= 1'b1;
+end
+
+wire enter_result_phase = err_fire || (~err_delay_start && (
 	cmd_invalid_start || cmd_sense_interrupt_status_start ||
 	cmd_notready_at_start || cmd_read_id_fm_at_start ||
 	(cmd_read_write_start && (cmd_read_write_incorrect_head_at_start || cmd_read_write_incorrect_sector_at_start || cmd_write_and_writeprotected_at_start)) ||
@@ -594,9 +626,9 @@ wire enter_result_phase =
 	(cmd_format_track_start && cmd_format_writeprotected_at_start) ||
 	(state == S_WAIT_FOR_FORMAT_INPUT && cmd_format_in_input_finish) ||
 	cmd_get_status_start ||
-	cmd_read_id_finished;
+	cmd_read_id_finished));
 
-wire raise_interrupt = dma_irq_enable && (
+wire raise_interrupt = dma_irq_enable && (err_fire || (~err_delay_start && (
 	cmd_notready_at_start || cmd_read_id_fm_at_start ||
 	(cmd_read_write_start && (cmd_read_write_incorrect_head_at_start || cmd_read_write_incorrect_sector_at_start)) ||
 	(cmd_write_normal_start && cmd_write_and_writeprotected_at_start) ||
@@ -605,7 +637,7 @@ wire raise_interrupt = dma_irq_enable && (
 	(state == S_WAIT_FOR_FORMAT_INPUT && cmd_format_in_input_finish) ||
 	delay_last_cycle ||
 	cmd_read_id_finished
-);
+)));
 
 wire reset_changeline =
 	(cmd_read_write_ok_at_start) ||
@@ -750,21 +782,30 @@ always @(posedge clk) pending_interrupt_last <= pending_interrupt;
 reg [7:0] delay_steps;
 always @(posedge clk) begin
 	if(~rst_n)                                        delay_steps <= 8'd0;
-	else if(cmd_recalibrate_start)                    delay_steps <= (cylinder[selected_drive[0]] == 8'd0)? 8'd0 : cylinder[selected_drive[0]] - 8'd1;
+	// A unit that does not exist (US bit 1: units 2/3 here) never raises
+	// TRACK 0, so the 765 walks its full 77 steps before giving up with EC
+	// -- the BIOS's equipment sweep recalibrates units 2/3 twice and waits
+	// that out on real hardware (77 x 5 ms at SRT=B). FDD Turbo keeps the old
+	// single-step answer.
+	else if(cmd_recalibrate_start)                    delay_steps <= (~turbo && io_writedata[1]) ? 8'd76 : (cylinder[selected_drive[0]] == 8'd0)? 8'd0 : cylinder[selected_drive[0]] - 8'd1;
 	else if(cmd_seek_start)                           delay_steps <= (cylinder[selected_drive[0]] == io_writedata)? 8'd0 : (cylinder[selected_drive[0]] > io_writedata)? cylinder[selected_drive[0]] - io_writedata - 8'd1 : io_writedata - cylinder[selected_drive[0]] - 8'd1; 
 	else if(!delay_rate && !delay_srt && delay_steps) delay_steps <= delay_steps - 8'd1;
 end
 
 // The uPD765's step rate is the count's complement: (16 - SRT) ms per step
 // at 500 kbps, so SRT=B is 5 ms and SRT=0 is the slowest walk at 16 ms.
-// Five bits to hold the SRT=0 case's full sixteen.
+// The count loaded is one less than the step's length because the reload
+// itself costs one tick of the rate chain: 15-SRT loaded = 16-SRT ticks per
+// step (the 16-SRT this used to load made every step a tick long -- SRT=B
+// walked at 6 ms, which the 77-step recalibrate of an absent unit showed as
+// 462 ms instead of 385).
 reg [4:0] delay_srt;
 always @(posedge clk) begin
 	if(~rst_n)                          delay_srt <= 5'd0;
-	else if(cmd_recalibrate_start)      delay_srt <= 5'd16 - {1'b0, specify_srt};
-	else if(cmd_seek_start)             delay_srt <= 5'd16 - {1'b0, specify_srt};
+	else if(cmd_recalibrate_start)      delay_srt <= 5'd15 - {1'b0, specify_srt};
+	else if(cmd_seek_start)             delay_srt <= 5'd15 - {1'b0, specify_srt};
 	else if(!delay_rate && delay_srt)   delay_srt <= delay_srt - 5'd1;
-	else if(!delay_rate && delay_steps) delay_srt <= 5'd16 - {1'b0, specify_srt};
+	else if(!delay_rate && delay_steps) delay_srt <= 5'd15 - {1'b0, specify_srt};
 end
 
 // turbo shifts the per-rate adder three places up: every tick the delay engine
