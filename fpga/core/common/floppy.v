@@ -599,7 +599,7 @@ wire cmd_read_id_fm_at_start = cmd_read_id_start && ~not_ready && ~cmd_read_id_h
 // index edge of the rotation model. FDD Turbo answers at once, as before.
 wire err_delay_start = ~turbo && (cmd_read_id_fm_at_start ||
 	(cmd_read_write_start && cmd_read_write_incorrect_sector_at_start && ~cmd_read_write_incorrect_head_at_start));
-wire rot_index = rot_edge && rot_slot_next == 8'd0;
+wire rot_index = rot_edge && rot_slot_next == 5'd0;
 reg       err_wait;
 reg       err_idx1;
 wire      err_fire = err_wait && err_idx1 && rot_index;
@@ -971,7 +971,7 @@ always @(posedge clk) begin
 	else if(state == S_WAIT_FOR_FORMAT_INPUT && cmd_format_in_input_finish)   reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, sector[selected_drive[0]], 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h40 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
 	// R is the sector whose ID field just passed the head (rotation model);
 	// FDD Turbo keeps the old answer, the last sector this drive addressed.
-	else if(cmd_read_id_finished)                                             reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, turbo ? sector[selected_drive[0]] : rot_slot + 8'd1, 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h00 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
+	else if(cmd_read_id_finished)                                             reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, turbo ? sector[selected_drive[0]] : {3'b000, rot_slot_inc}, 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h00 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
 	// A unit with no media (or no drive at all, US>1) must answer with the FAULT
 	// bit set -- ST3 = 0x80|HD|US, the np21w "drive not equipped" reply. Returning
 	// a merely-not-ready ST3 makes the PC-98 BIOS wait for a ready that can
@@ -1113,23 +1113,25 @@ end
 wire [7:0]  rot_spt  = media_sectors_per_track[selected_drive[0]];
 wire        rot_360  = media_is_1024[selected_drive[0]] || rot_spt == 8'd15;
 wire [10:0] rot_inc  = {1'b0, rot_spt, 2'b00} + (rot_360 ? {2'b00, rot_spt, 1'b0} : {3'b000, rot_spt});
-reg  [27:0] rot_acc;
-wire [27:0] rot_sum  = rot_acc + {17'd0, rot_inc};
-wire        rot_edge = rot_sum >= clk_rate;
+// 26 bits of phase cover any clk_rate below 67 MHz (clk_chipset is 42.95);
+// 5-bit slots cover every track this controller serves (N=2/3: 8..18 spt).
+reg  [25:0] rot_acc;
+wire [25:0] rot_sum  = rot_acc + {15'd0, rot_inc};
+wire        rot_edge = {2'b00, rot_sum} >= clk_rate;
 always @(posedge clk) begin
-	if(~rst_n) rot_acc <= 28'd0;
-	else       rot_acc <= rot_edge ? rot_sum - clk_rate : rot_sum;
+	if(~rst_n) rot_acc <= 26'd0;
+	else       rot_acc <= rot_edge ? rot_sum - clk_rate[25:0] : rot_sum;
 end
 
-reg  [7:0] rot_slot;
-wire [7:0] rot_slot_inc  = rot_slot + 8'd1;
-wire [7:0] rot_slot_next = (rot_slot_inc >= rot_spt) ? 8'd0 : rot_slot_inc;
+reg  [4:0] rot_slot;
+wire [4:0] rot_slot_inc  = rot_slot + 5'd1;
+wire [4:0] rot_slot_next = ({3'b000, rot_slot_inc} >= rot_spt) ? 5'd0 : rot_slot_inc;
 always @(posedge clk) begin
-	if(~rst_n)        rot_slot <= 8'd0;
+	if(~rst_n)        rot_slot <= 5'd0;
 	else if(rot_edge) rot_slot <= rot_slot_next;
 end
 
-reg  [7:0] rot_target;
+reg  [4:0] rot_target;
 reg        rot_run;
 reg  [3:0] rot_credit;
 wire rot_data_ok = turbo || rot_run;
@@ -1141,7 +1143,7 @@ always @(posedge clk) begin
 		rot_credit <= 4'd0;
 	end
 	else if(cmd_read_write_ok_at_start) begin
-		rot_target <= command[31:24] - 8'd1;
+		rot_target <= command[28:24] - 5'd1;
 		rot_run    <= 1'b0;
 		rot_credit <= 4'd0;
 	end
