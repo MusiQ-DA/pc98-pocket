@@ -669,6 +669,19 @@ jobs:
           ./obj_ramimgfdc/rf | tee ramimgfdc.log
           grep -q "PASS tb_ramimg_fdc" ramimgfdc.log
 
+      - name: FDD Turbo off turns the disk (2HD 20.8 ms slots, rotational latency)
+        run: |
+          S=fpga/core
+          # floppy.v's rotation model at the real clk_chipset rate: 8
+          # consecutive sectors one slot apart, single reads that wait for
+          # their sector, a slow fill that does not cost a revolution, READ
+          # ID at the next header -- and FDD Turbo keeping the old fast path.
+          verilator --binary --timing -Wno-fatal --top-module tb_fdd_rot \
+            -Isim $S/common/floppy.v $S/common/simple_fifo.v \
+            sim/tb_fdd_dma_model.sv sim/tb_fdd_rot.sv -o rot --Mdir obj_fddrot
+          ./obj_fddrot/rot | tee fddrot.log
+          grep -q "PASS tb_fdd_rot" fddrot.log
+
       - name: the SCSI register window indexes and increments like the board
         run: |
           S=fpga/core

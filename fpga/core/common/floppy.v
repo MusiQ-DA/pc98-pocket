@@ -90,7 +90,8 @@ module floppy
 
 	// FDD Turbo, from the OSD's settings file (via CHIPSET/PERIPHERALS, same
 	// clock domain): relaxes the two pacing terms this engine owns -- the
-	// SRT-derived step-train delay and the fixed per-sector wait -- while the
+	// SRT-derived step-train delay and the fixed per-sector wait -- and switches
+	// off the rotation model (see "rotation" below), while the
 	// command/status protocol, the request/FIFO handshake and the interrupt
 	// behaviour are untouched. Low is the authentic pace.
 	input             turbo,
@@ -274,7 +275,7 @@ always @(posedge clk) begin
 	else if(cmd_format_ok_at_start)                                             datareg_ready <= 1'b0;
 
 	else if(execute_ndma && state == S_WAIT_FOR_EMPTY_READ_FIFO && ndma_read)   datareg_ready <= 1'b0;
-	else if(execute_ndma && state == S_WAIT_FOR_EMPTY_READ_FIFO && ~fifo_empty) datareg_ready <= 1'b1;
+	else if(execute_ndma && state == S_WAIT_FOR_EMPTY_READ_FIFO && ~fifo_empty && rot_data_ok) datareg_ready <= 1'b1;
 
 	else if(execute_ndma && state == S_WAIT_FOR_FULL_WRITE_FIFO && ndma_write)  datareg_ready <= 1'b0;
 	else if(execute_ndma && state == S_WAIT_FOR_FULL_WRITE_FIFO)                datareg_ready <= ~fifo_full;
@@ -312,7 +313,7 @@ always @(posedge clk) begin
 	else if(~execute_ndma)                                                                ndma_irq <= 1'b0;
 
 	else if(state == S_WAIT_FOR_EMPTY_READ_FIFO && ndma_read)                             ndma_irq <= 1'b0;
-	else if(state == S_WAIT_FOR_EMPTY_READ_FIFO && ~fifo_empty && &ndma_irq_to)           ndma_irq <= 1'b1;
+	else if(state == S_WAIT_FOR_EMPTY_READ_FIFO && ~fifo_empty && rot_data_ok && &ndma_irq_to) ndma_irq <= 1'b1;
 
 	else if(state == S_WAIT_FOR_FULL_WRITE_FIFO && ndma_write)                            ndma_irq <= 1'b0;
 	else if(state == S_WAIT_FOR_FULL_WRITE_FIFO && ~fifo_full && &ndma_irq_to)            ndma_irq <= 1'b1;
@@ -666,7 +667,7 @@ wire cmd_read_id_hang_at_start =
     ~media_present[selected_drive[0]];  //no media
 
 wire cmd_read_id_ok_at_start = cmd_read_id_start && ~cmd_read_id_hang_at_start && command[6];
-wire cmd_read_id_finished = state == S_WAIT && !command_wait_counter && cmd_read_id_in_progress;
+wire cmd_read_id_finished = state == S_WAIT && !command_wait_counter && cmd_read_id_in_progress && rot_gate;
 
 //------------------------------------------------------------------------------ cmd: specify
     
@@ -927,7 +928,9 @@ always @(posedge clk) begin
 	else if(state == S_CHECK_TC && cmd_read_write_finish)                     reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, sector[selected_drive[0]], 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h00 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
 	else if(state == S_CHECK_TC && cmd_format_finish)                         reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, sector[selected_drive[0]], 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h00 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
 	else if(state == S_WAIT_FOR_FORMAT_INPUT && cmd_format_in_input_finish)   reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, sector[selected_drive[0]], 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h40 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
-	else if(cmd_read_id_finished)                                             reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, sector[selected_drive[0]], 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h00 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
+	// R is the sector whose ID field just passed the head (rotation model);
+	// FDD Turbo keeps the old answer, the last sector this drive addressed.
+	else if(cmd_read_id_finished)                                             reply <= { 24'd0, media_is_1024[selected_drive[0]] ? 8'd3 : 8'd2, turbo ? sector[selected_drive[0]] : rot_slot + 8'd1, 7'b0,head[selected_drive[0]], cylinder[selected_drive[0]], 8'h00, 8'h00, (8'h00 | { 5'd0, head[selected_drive[0]],  selected_drive }) };
 	// A unit with no media (or no drive at all, US>1) must answer with the FAULT
 	// bit set -- ST3 = 0x80|HD|US, the np21w "drive not equipped" reply. Returning
 	// a merely-not-ready ST3 makes the PC-98 BIOS wait for a ready that can
@@ -1009,7 +1012,7 @@ always @(posedge clk) begin
 
 	//read id
 	else if(state == S_IDLE && cmd_read_id_ok_at_start)                           state <= S_WAIT;
-	else if(state == S_WAIT && !command_wait_counter && cmd_read_id_in_progress)  state <= S_IDLE;
+	else if(cmd_read_id_finished)                                                 state <= S_IDLE;
 
 	//count
 	else if(state == S_PREPARE_COUNT)                                             state <= S_COUNT_LOGICAL;
@@ -1019,7 +1022,7 @@ always @(posedge clk) begin
 
 	//update read/write/format
 	else if(state == S_UPDATE_SECTOR)                                             state <= S_WAIT;
-	else if(state == S_WAIT && !command_wait_counter && ~cmd_read_id_in_progress) state <= S_CHECK_TC;
+	else if(state == S_WAIT && !command_wait_counter && ~cmd_read_id_in_progress && rot_gate) state <= S_CHECK_TC;
 	else if(state == S_CHECK_TC && (cmd_read_write_finish || cmd_format_finish))  state <= S_IDLE;
 	else if(state == S_CHECK_TC && cmd_format_in_progress)                        state <= S_WAIT_FOR_FORMAT_INPUT;
 	else if(state == S_CHECK_TC)                                                  state <= S_PREPARE_COUNT;
@@ -1030,6 +1033,85 @@ always @(posedge clk) begin
 	if(~rst_n)                                       command_wait_counter <= 0;
 	else if(state != S_WAIT)                         command_wait_counter <= turbo ? 16'd500 : 16'd4000; // was calculated floppy_wait_cycles but was buggy, so use fixed wait time; turbo takes an eighth of it
 	else if(state == S_WAIT && command_wait_counter) command_wait_counter <= command_wait_counter - 16'd1;
+end
+
+//------------------------------------------------------------------------------ rotation (FDD Turbo off)
+//
+// A real drive answers READ DATA / WRITE DATA / READ ID only when the sector
+// comes round under the head. np21w does not model this (fdc_intwait is a flat
+// 512 clocks), so the reference here is the media itself:
+//
+//   2HD  8 x 1024 B  360 rpm  166.7 ms/rev  20.8 ms per sector slot
+//   2HC 15 x  512 B  360 rpm  166.7 ms/rev  11.1 ms
+//   2DD  8/9 x 512 B 300 rpm  200.0 ms/rev  25.0 / 22.2 ms
+//   1.44 18 x 512 B  300 rpm  200.0 ms/rev  11.1 ms
+//
+// The rpm is inferred from the MOUNTED media (1024-byte sectors or 15 per
+// track -> 360, else 300) rather than from the guest's 1 MB / 640 KB mode
+// select: a guest whose mode does not match the media cannot read it on real
+// hardware either, so the two agree whenever the read can succeed.
+//
+// One spindle, shared by both drives: the phase of a drive nobody is looking
+// at is arbitrary anyway. The track is spt equal slots and sector R sits in
+// slot R-1 (no interleave/skew; a D88 with an irregular layout is timed as if
+// it were regular). The slot boundary is a phase accumulator on clk_rate --
+// rps*spt added per clock, a boundary each time it passes clk_rate -- so a
+// slot is exactly clk_rate/(rps*spt) clocks with no divider, and the benches
+// that run clock_rate=2000 get a proportionally tiny revolution.
+//
+// Timing rule: a sector is "passed" at the end of its slot. rot_run marks that
+// the first target sector's header has gone by (DMA/PIO data may then flow);
+// every later boundary is one more physical sector, banked in rot_credit, and
+// the engine may finish a sector (S_WAIT exit) only against a credit. So a
+// k-sector transfer ends at max(firmware fill, physical end of sector k) --
+// the firmware fill runs WHILE the disk turns, never in series with it, and a
+// late fill never costs an extra revolution. READ ID finishes at the next
+// header. FORMAT TRACK and FDD Turbo keep the old fixed-wait behaviour.
+// Within a sector the bytes are not paced one by one: once the header has
+// passed the DMA drains at its own speed; only the completion is physical.
+wire [7:0]  rot_spt  = media_sectors_per_track[selected_drive[0]];
+wire        rot_360  = media_is_1024[selected_drive[0]] || rot_spt == 8'd15;
+wire [10:0] rot_inc  = {1'b0, rot_spt, 2'b00} + (rot_360 ? {2'b00, rot_spt, 1'b0} : {3'b000, rot_spt});
+reg  [27:0] rot_acc;
+wire [27:0] rot_sum  = rot_acc + {17'd0, rot_inc};
+wire        rot_edge = rot_sum >= clk_rate;
+always @(posedge clk) begin
+	if(~rst_n) rot_acc <= 28'd0;
+	else       rot_acc <= rot_edge ? rot_sum - clk_rate : rot_sum;
+end
+
+reg  [7:0] rot_slot;
+wire [7:0] rot_slot_inc  = rot_slot + 8'd1;
+wire [7:0] rot_slot_next = (rot_slot_inc >= rot_spt) ? 8'd0 : rot_slot_inc;
+always @(posedge clk) begin
+	if(~rst_n)        rot_slot <= 8'd0;
+	else if(rot_edge) rot_slot <= rot_slot_next;
+end
+
+reg  [7:0] rot_target;
+reg        rot_run;
+reg  [3:0] rot_credit;
+wire rot_data_ok = turbo || rot_run;
+wire rot_gate    = turbo || |rot_credit || cmd_format_in_progress;
+wire rot_take    = state == S_WAIT && !command_wait_counter && |rot_credit && ~cmd_format_in_progress;
+always @(posedge clk) begin
+	if(~rst_n | sw_reset) begin
+		rot_run    <= 1'b0;
+		rot_credit <= 4'd0;
+	end
+	else if(cmd_read_write_ok_at_start) begin
+		rot_target <= command[31:24] - 8'd1;
+		rot_run    <= 1'b0;
+		rot_credit <= 4'd0;
+	end
+	else if(cmd_read_id_ok_at_start) begin
+		rot_run    <= 1'b1;   // any header will do
+		rot_credit <= 4'd0;
+	end
+	else begin
+		if(rot_edge && ~rot_run && rot_slot_next == rot_target) rot_run <= 1'b1;
+		rot_credit <= rot_credit + {3'd0, rot_edge && rot_run && ~&rot_credit} - {3'd0, rot_take};
+	end
 end
 
 //------------------------------------------------------------------------------ count logical sector
@@ -1123,7 +1205,7 @@ end
 assign dma_writedata = fifo_q;
 
 assign dma_req = ~execute_ndma   && ~dma_has_terminated && dma_irq_enable && ~dma_ack && (
-	(cmd_read_normal_in_progress  && ~fifo_empty && state == S_WAIT_FOR_EMPTY_READ_FIFO) ||
+	(cmd_read_normal_in_progress  && ~fifo_empty && rot_data_ok && state == S_WAIT_FOR_EMPTY_READ_FIFO) ||
 	(cmd_write_normal_in_progress && ~fifo_full && state == S_WAIT_FOR_FULL_WRITE_FIFO) ||
 	(cmd_format_in_progress       && format_data_count < 3'd4 && state == S_WAIT_FOR_FORMAT_INPUT)
 );
