@@ -1,0 +1,393 @@
+//
+// pc98_fdc_glue -- the PC-98 FDC ports, onto floppy.v's AT register file.
+//
+// floppy.v is a uPD765 with an AT skin: the chip's own MSR and FIFO sit at
+// its registers 4 and 5, and everything else it needs -- drive select, motor,
+// DMA/IRQ enable, reset -- arrives through the AT's Digital Output Register at
+// register 2, plus a data rate at 4 or 7.
+//
+// A PC-98 has the same uPD765 and none of that skin. It has TWO windows onto
+// one register file, an interface-select port that says which of them is live,
+// and its interrupt on the SLAVE 8259:
+//
+//     0x90 / 0xC8   R    main status (MSR)
+//     0x92 / 0xCA   R/W  data (the command/result FIFO)
+//     0x94 / 0xCC   R/W  control
+//     0xBE          R/W  interface select ("chgreg")
+//
+// ---------------------------------------------------------------------------
+// THE INTERRUPT CONTRACT -- what this module exists for the second time.
+//
+// The first cut of this glue mapped the registers and said nothing about the
+// interrupt, and that cost a hardware cycle: the on-screen POST panel stopped
+// at MEMORY 640KB OK reading LVL 41 -- master IRQ0 plus master IRQ6 asserted
+// and never cleared -- with the guest still inside the FDC code (IO 00BE 00CC).
+// Master IRQ6 is the AT's floppy line. A PC-98 does not have one there.
+//
+//   WHO ASSERTS IT. floppy.v's irq, on command completion -- see its
+//   raise_interrupt, gated by dma_irq_enable, which is DOR bit 3. On the
+//   PC-98 nothing gates the interrupt: the data book's DMAE bit (0x94
+//   bit 4) gates only DRQ/DACK, and np21w raises int_stat regardless of
+//   the control register -- so the synthesised DOR holds bit 3 set.
+//
+//   WHERE IT GOES. The SLAVE PIC: IRQ11 (INT 13h) when the 2HD window is the
+//   live one, IRQ10 (INT 12h) when the 2DD window is. Three independent
+//   witnesses:
+//     * np21w io/fdc.c's fdc_intwait does pic_setirq(0x0b) when
+//       fdc.chgreg & 1, else pic_setirq(0x0a).
+//     * The BIOS gates each entry point on the SLAVE's mask register: FF4B3
+//       `in al,0x0A / test al,0x08` before the 2HD path at FF4D9, and FF438
+//       `in al,0x0A / test al,0x04` before the 2DD path at FF44C. Masked ->
+//       AH=40h, "no such equipment".
+//     * ITF F85C3-F85D8 programs the slave with ICW2 = 0x10, so slave IRQ2/3
+//       are INT 12h/13h -- the vectors the two handlers at FFAF6 (2HD, reads
+//       0x90) and FFB69 (2DD, reads 0xC8) sit on.
+//
+//   WHAT CLEARS IT. A read of the result phase from the DATA port, and nothing
+//   else. The BIOS's handler at FFB08/FFB7A reads the MSR, and either CB is set
+//   and it drains the result bytes, or it issues SENSE INTERRUPT STATUS (08h)
+//   and reads ST0/PCN -- both are reads of 0x92/0xCA. That is floppy.v's
+//   register 5, and floppy.v lowers irq on exactly `io_read && io_address == 5`.
+//   np21w agrees: io/fdc.c:920-928, fdc_dataread calls fdc_interruptreset()
+//   once the result phase has drained. There is no acknowledge port, and the
+//   control port does not clear it -- only a reset does (below).
+//
+// So the mapping was never the missing half; the ROUTING was. This module now
+// owns both, and hands the chipset irq_2hd / irq_2dd instead of one line into
+// the master.
+//
+// ---------------------------------------------------------------------------
+// 0xBE, THE INTERFACE SELECT. np21w io/fdc.c's fdc_obe/fdc_ibe
+// and the guard at the head of fdc_o92/fdc_o94/fdc_i90/fdc_i92/fdc_i94:
+//
+//     if (((port >> 4) ^ fdc.chgreg) & 1) return;     // or return 0xff
+//
+// (port >> 4) & 1 is 1 for 0x9x and 0 for 0xCx, so chgreg bit 0 picks which
+// window reaches the chip; the other one ignores writes and reads 0xFF. Bit 1
+// is the media type, bit 2 arms np21w's ready-attention interrupt. Reset value is
+// 3 (fdc_reset, io/fdc.c:1155-1161), which is why the stub's 0xBE constant was
+// 0xFB. The read is `(chgreg & 3) | 8 | 0xf0`.
+//
+// A constant is not good enough once the floppy is real. The BIOS steers ITSELF
+// with this byte -- ITF FAFD0 / FAFEE / FB01B all do `in al,0xBE / test al,1`
+// to choose between 0x90 and 0xC8, and FF3C3 does a read-modify-write
+// (`in al,0xBE / xor al,2 / and al,3 / out 0xBE,al`) to flip the media type
+// while probing. Answering 0xFB forever tells it the flip never took.
+//
+// 0x94 / 0xCC READ. Also NOT a readback of what was written: np21w's fdc_i94
+// (io/fdc.c:1064-1087) synthesises a constant --
+//
+//     0x40 always
+//   | 0x20 | 0x10  for the 0xCx port only  (DMA, and "ready")
+//   | 0x04         if dipsw[0] & 8 ("internal drives first"), else 0x08
+//
+// -- so 0x94 reads 0x44 and 0xCC reads 0x74 on this machine's dip setting,
+// which is the one the stub's 0x94 constant already chose. Both bits matter:
+// the BIOS's 2DD ready test at FFE6E is `in al,0xCC / test al,0x10`, and FF6DA
+// uses bits 2 and 3 to pick which half of the drive-equipment mask survives --
+// EXACTLY ONE of them may be set, and the old `latch | 0x30` readback set both.
+//
+// ---------------------------------------------------------------------------
+// WHAT floppy.v WANTS in register 2 (its io_readdata_prepare and the writes
+// underneath):
+//
+//     bit 0  selected_drive      bit 2  enable -- clearing it RESETS
+//     bit 3  dma_irq_enable      bit 4  motor_enable[0]
+//     bit 5  motor_enable[1]
+//
+// The PC-98 control port (np21w fdc_o94, io/fdc.c:990-1040) acts on three
+// bits and ignores the rest:
+//
+//     0x80   0 -> 1 resets the FDC (fdcstatusreset)
+//     0x10   any change resets status and re-checks the DMA controller
+//     0x08   interrupt enable
+//
+// So the mapping is not bit-for-bit, it is by meaning:
+//
+//   enable       held at 1. A PC-98 has no enable bit because the controller
+//                is always enabled; leaving it 0 would keep floppy.v in reset
+//                forever.
+//   motors       held at 1. Motor control on a PC-98 is not in this register
+//                and floppy.v refuses to seek without them.
+//   drive select left to floppy.v, which already takes it from the unit field
+//                of each uPD765 command (cmd_recalibrate_start and friends
+//                latch io_writedata[0]) -- which is how a real PC-98 does it.
+//   dma_irq_en   from control bit 3, the one np21w treats as interrupt enable.
+//   reset        control bit 7 going 0 -> 1 pulses it, as np21w does. floppy.v
+//                accepts a reset at register 4 with bit 7 set, so the pulse
+//                goes there rather than by dropping enable -- dropping enable
+//                would need a second write to restore it and the guest never
+//                makes one.
+//   bit 0x10     NOT mapped, deliberately. np21w's fdcstatusreset() only puts the
+//                command engine back to RQM-idle; floppy.v's nearest equivalent
+//                is sw_reset, which also CLEARS IRQ and reloads reset_sensei.
+//                The BIOS drops bit 4 (0x18 -> 0x08 at FF44C/FF4DB) right
+//                before it waits for the drive, so spending a sw_reset there
+//                would throw away the interrupt that wait is for. Nothing in
+//                either ROM is known to need it; if something turns out to,
+//                it wants its own narrower reset in floppy.v, not this one.
+//
+// A reset's interrupt: np21w's fdc_o94 schedules one when bit 7 rises with
+// bit 3 set. floppy.v raises none at reset, so the attention timer below
+// does. floppy.v's reset_sensei hands back 0xC0|unit -- np21w's FDCRLT_AI --
+// to the first four SENSE INTERRUPT commands after a reset.
+//
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+
+`default_nettype none
+
+module pc98_fdc_glue #(
+    // 1 puts a 3-mode (1.44 MB-capable) drive on the bus -- the 0x4BE register
+    // a PC-9821, or a 9801 with such a drive attached, answers. np21w's
+    // fdc.support144. 0 leaves the port undecoded, as on a plain 9801.
+    parameter SUPPORT_144 = 1
+) (
+    input  wire        clk,
+    input  wire        rst,
+
+    // Guest side. sel_stat/sel_data/sel_ctrl are the decodes for 0x90/0xC8,
+    // 0x92/0xCA and 0x94/0xCC -- BOTH windows, undivided; port_2dd is which of
+    // the two this cycle names, and the chgreg guard below decides whether it
+    // is the live one. sel_mode is 0xBE. wr_stb is one cycle at the END of a
+    // write, the house idiom, with wr_data sampled while the strobe was low.
+    input  wire        sel_stat,
+    input  wire        sel_data,
+    input  wire        sel_ctrl,
+    input  wire        sel_mode,
+    input  wire        sel_mode144,   // 0x4BE: the 3-mode drive's density select
+    input  wire        port_2dd,     // 0 = 0x90/0x92/0x94, 1 = 0xC8/0xCA/0xCC
+    input  wire        wr_stb,
+    input  wire  [7:0] wr_data,
+    // rd_stb is the matching one-cycle strobe at the START of a read of the
+    // status or data port. It has to come through here rather than straight to
+    // floppy.v because a read of the data port is THE interrupt acknowledge --
+    // see the contract above -- so the chgreg guard has to cover it too, or a
+    // probe of the dead window silently eats the live window's interrupt.
+    input  wire        rd_stb,
+
+    // floppy.v side: which of its registers this cycle addresses, whether a
+    // read or a write is happening and what a write carries, and its interrupt
+    // coming back.
+    output logic [2:0] fd_addr,
+    output logic       fd_write,
+    output logic       fd_read,
+    output logic [7:0] fd_wdata,
+    input  wire        fd_irq,
+    // floppy.v's MSR busy bit: command executing or result bytes still
+    // held. The attention interrupt waits for it to fall -- firing into a
+    // result phase lets the ISR it dispatches drain bytes the in-flight
+    // interrupt is still reading, which corrupts the probe's bookkeeping.
+    input  wire        fd_busy,
+    // Which drives hold a disk.
+    input  wire  [1:0] fd_media,
+
+    // Chipset side.
+    output logic [7:0] ctrl_readback,  // 0x94 / 0xCC read
+    output logic [7:0] mode_readback,  // 0xBE read
+    output logic       group_live,     // this cycle's window is the selected one
+    output logic       irq_2hd,        // slave IRQ11 -> INT 13h
+    output logic       irq_2dd,        // slave IRQ10 -> INT 12h
+    // 0x94 bit 4 (DMAE): the flip-flop the hardware data book puts on the
+    // DRQ/DACK lines. Peripherals ANDs it with floppy.v's dma_req -- a
+    // control write with bit 4 clear is how the BIOS closes the channel.
+    output logic       dma_enable,
+    // Bit 6 of the live window's control byte: np21w's fdc.ctrlreg & 0x40,
+    // the adapter's forced READY. floppy.v answers an equipped empty drive
+    // as ready while it is set (the BIOS's 0x48 around its equipment sweep).
+    output logic       force_ready,
+    output logic [7:0] reg144_readback   // 0x4BE read
+);
+
+    logic [7:0] ctrl_q;
+    logic [7:0] chgreg;
+    logic       reset_pending;
+
+    // ---- the ready-attention interrupt -----------------------------------
+    //
+    // np21w's fdc_o94 (io/fdc.c): when bit 3 of the control register rises, in
+    // the live window and with 0xBE bit 2 set, every drive with a disk in it
+    // gets an "attention" interrupt FDC_INT_DELAY (6 x 100 ms) later, on the
+    // line 0xBE bit 0 selects at that moment (fdc_intwait). One register
+    // serves both windows, so changing windows makes no edge. The BIOS asks
+    // for it exactly so: FF562 sets 0xBE bit 2, FF56C then writes 0x08.
+    //
+    // The same delay follows a controller reset -- bit 7 rising with bit 3
+    // set -- whatever 0xBE bit 2 says and disk or no disk. The BIOS's reset
+    // at FF1E8 writes 0xC8 with that bit clear, so this is the one the POST
+    // gets.
+    //
+    // The disk is looked for when the delay ends, not when it starts: here an
+    // image can still be mounting while the BIOS writes the port.
+    localparam [24:0] ATT_DELAY = 25'd25_772_000;   // ~600 ms
+    logic        att_armed, att_wait, att_pulse;
+    logic        att_reset;     // armed by a reset: no disk needed
+    logic [24:0] att_timer;
+    always_ff @(posedge clk, posedge rst) begin
+        if (rst) begin
+            att_armed <= 1'b0;
+            att_wait  <= 1'b0;
+            att_pulse <= 1'b0;
+            att_reset <= 1'b0;
+            att_timer <= 25'd0;
+        end
+        else begin
+            att_pulse <= 1'b0;
+            if (att_armed) begin
+                att_timer <= att_timer + 25'd1;
+                if (att_timer == ATT_DELAY) begin
+                    att_armed <= 1'b0;
+                    att_wait  <= att_reset | (|fd_media);
+                end
+            end
+            // Not a command's result, but the ISR it dispatches cannot tell:
+            // fired mid-result it would drain bytes the interrupt in flight
+            // still owns. Hold it until the chip is idle.
+            if (att_wait && !fd_busy) begin
+                att_wait  <= 1'b0;
+                att_pulse <= 1'b1;
+            end
+            if (wr_stb && sel_ctrl && group_live && wr_data[3]
+                && ((wr_data[7] && !ctrl_q[7]) || (chgreg[2] && !ctrl_q[3]))) begin
+                att_reset <= (wr_data[7] && !ctrl_q[7]) | (att_armed & att_reset);
+                att_armed <= 1'b1;
+                att_timer <= 25'd0;
+            end
+        end
+    end
+
+    // np21w fdc_reset (io/fdc.c:1155-1161): fdc.chgreg = 3. Bit 0 set means the
+    // 0x90/0x92/0x94 window is the live one out of reset.
+    always_ff @(posedge clk, posedge rst) begin
+        if (rst) chgreg <= 8'h03;
+        else if (wr_stb && sel_mode) chgreg <= wr_data;
+    end
+
+    // ---- 0x4BE, the 3-mode drive's density select --------------------------
+    //
+    // np21w io/fdc.c's fdc_o4be / fdc_i4be (io/fdc.c:1203-1219), attached only
+    // when the machine is 1.44-capable (fdc.support144 -- a PC-9821, or a 9801
+    // carrying a 3-mode drive). A write names a drive and a density, a read
+    // reports the last-stored density for the drive the register last named:
+    //
+    //     write  bit 6:5  drive (0-3)      bit 4  strobe     bit 0  mode
+    //            -> if (dat & 0x10) rpm[(dat >> 5) & 3] = dat & 1
+    //     read   rpm[reg144[6:5]] | 0xFE
+    //
+    // The mode is bookkeeping for the guest, exactly as it is in np21w: the
+    // drive serves whatever the mounted image actually is (the firmware's
+    // geometry comes from the image size), so rpm[] records the selection
+    // without changing what the media is.
+    logic [7:0] reg144;
+    logic [3:0] fdd_rpm;
+    always_ff @(posedge clk, posedge rst) begin
+        if (rst) begin
+            reg144  <= 8'h00;
+            fdd_rpm <= 4'h0;
+        end
+        else if (wr_stb && sel_mode144) begin
+            reg144 <= wr_data;
+            if (wr_data[4]) fdd_rpm[wr_data[6:5]] <= wr_data[0];
+        end
+    end
+    assign reg144_readback = ~SUPPORT_144[0] ? 8'hFF
+                                             : (8'hFE | {7'd0, fdd_rpm[reg144[6:5]]});
+
+    // np21w's guard, ((port >> 4) ^ chgreg) & 1, with (port >> 4) & 1 written as
+    // ~port_2dd: live when chgreg[0] and port_2dd disagree.
+    assign group_live = chgreg[0] ^ port_2dd;
+
+    // fdc_ibe, io/fdc.c:1109-1115: (chgreg & 3) | 8 | 0xf0.
+    assign mode_readback = 8'hF8 | {6'd0, chgreg[1:0]};
+
+    // fdc_i94, io/fdc.c:1152-1180. The dead window reads 0xFF, as every one
+    // of np21w's handlers does when the guard rejects the port. The live value
+    // is 0x40 | 0x20 | 0x10 (0xCx port only) | (0x04 if dipsw[0]&8 else
+    // 0x08), and the dipsw[0] THERE IS NOT WHAT PORT 0x31 READS -- that is
+    // dipsw[1], DIP 1-4; fdc_i94 reads dipsw[0], DIP 5-8, which np21w defaults
+    // to 0x3E. Bit 3 set, so the 0x04 arm: 0x44, the value the stub chose all
+    // along. (The swap to 0x48 cost a hardware round: the probe's FD80:F41F
+    // helper may shift the byte left, and 0x48 shifted is 0x90, whose bit 3
+    // is clear -- [0x480] bit 3 never rose and the boot parked on SENSE
+    // INTERRUPT forever.)
+    assign ctrl_readback = ~group_live ? 8'hFF
+                         :  port_2dd   ? 8'h74   // 0x40 | 0x20 | 0x10 | 0x04
+                                       : 8'h44;  // 0x40 |               0x04
+
+    // np21w's pic_setirq(0x0b) / pic_setirq(0x0a), io/fdc.c:47-51: the same
+    // chgreg bit that picks the window picks the interrupt, the controller's
+    // own and the attention alike.
+    assign irq_2hd = (fd_irq | att_pulse) & chgreg[0];
+    assign irq_2dd = (fd_irq | att_pulse) & ~chgreg[0];
+
+    // Only the live window reads the chip. The dead one is answered with 0xFF
+    // by the chipset and never reaches floppy.v, so it cannot lower irq.
+    assign fd_read = rd_stb & group_live & (sel_stat | sel_data);
+
+    always_ff @(posedge clk, posedge rst) begin
+        if (rst) begin
+            ctrl_q        <= 8'h00;
+            reset_pending <= 1'b0;
+        end else begin
+            if (wr_stb && sel_ctrl && group_live) begin
+                // np21w: the reset fires on the 0 -> 1 edge of bit 7, not on the
+                // level. A guest that leaves the bit set does not hold the
+                // controller down.
+                if (wr_data[7] && !ctrl_q[7])
+                    reset_pending <= 1'b1;
+                ctrl_q <= wr_data;
+            end
+            else if (reset_pending)
+                reset_pending <= 1'b0;   // one cycle is one write to floppy.v
+        end
+    end
+
+    // The synthesised DOR, all constants: bit 2 (enable), bits 4-5 (motors)
+    // and bit 3 (dma_irq_enable) have no PC-98 driver. Bit 3 stays SET --
+    // the PC-98's DMA gate is 0x94 bit 4 (DMAE), a flip-flop on the DRQ/DACK
+    // lines per the hardware data book, and it does not touch the interrupt.
+    // DMAE is exported below and gates fdd_dma_req in Peripherals.
+    wire [7:0] dor = {2'b00, 1'b1, 1'b1, 1'b1, 1'b1, 1'b0, 1'b0};
+    //                      mot1  mot0  irq_en   enable      drive
+
+    assign dma_enable = ctrl_q[4];
+    assign force_ready = ctrl_q[6];
+
+    always_comb begin
+        // Order matters: a pending reset outranks the cycle's own access, and
+        // a control write becomes a DOR write rather than reaching floppy.v's
+        // register 4, which would be read as a data-rate change. A window that
+        // chgreg has not selected reaches floppy.v not at all -- neither the
+        // address nor the write -- which is np21w's guard.
+        if (reset_pending) begin
+            fd_addr  = 3'd4;
+            fd_write = 1'b1;
+            fd_wdata = 8'h80;          // floppy.v resets on reg 4 bit 7
+        end
+        else if (wr_stb && sel_ctrl && group_live) begin
+            fd_addr  = 3'd2;
+            fd_write = 1'b1;
+            fd_wdata = dor;
+        end
+        else if (sel_data && group_live) begin
+            fd_addr  = 3'd5;
+            fd_write = wr_stb;
+            fd_wdata = wr_data;
+        end
+        else if (sel_stat) begin
+            fd_addr  = 3'd4;           // the MSR, and it is read-only
+            fd_write = 1'b0;
+            fd_wdata = wr_data;
+        end
+        else begin
+            // Everything else parks on the MSR too: the dead window, and any
+            // cycle that is none of ours. Register 4 is harmless to address.
+            fd_addr  = 3'd4;
+            fd_write = 1'b0;
+            fd_wdata = wr_data;
+        end
+    end
+
+endmodule
+
+`default_nettype wire

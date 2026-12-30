@@ -1,0 +1,1215 @@
+name: build
+# The profile in the title is how scripts/tools/ci_run.py tells the runs apart
+# before they have artifacts.
+run-name: "build (${{ inputs.profile || 'release' }}): ${{ github.head_ref || github.ref_name }}"
+
+on:
+  push:
+    branches: [main]
+    # Docs-only commits don't change the bitstream; skip the Quartus build for
+    # them. CI config itself, and tools/ (the benches run it), still trigger.
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
+      - 'LICENSES/**'
+  # Pull requests get the sims and the firmware checks; the bitstream is built
+  # after the merge. No secrets are involved, so forks are fine.
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
+      - 'LICENSES/**'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: >-
+          release = what ships (fpga/config.tcl as committed: OPNA on, no JTAG
+          probe); debug = the JTAG measurement build every scripts/jtag_* flow
+          needs (probe on, OPNA off to make room)
+        type: choice
+        options: [release, debug]
+        default: release
+
+env:
+  PROFILE: ${{ inputs.profile || 'release' }}
+  # raetro/quartus:pocket, pinned: the tag is mutable, the digest is not.
+  QUARTUS_IMAGE: raetro/quartus@sha256:5572fce025806b778bb80b6d8c4350f5486ae78072892080897d80072d226a55
+
+# A newer push on the same ref supersedes a running build -- the old
+# bitstream would never be fetched anyway.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.profile || 'release' }}
+  cancel-in-progress: true
+
+# permissions stay minimal: every job only reads.
+permissions:
+  contents: read
+
+jobs:
+
+  sim:
+    # Pinned: ubuntu-latest moved to Verilator 5.032, whose --timing
+    # scheduling breaks tb_sdram_mp's write/read-back (all-zero data) on
+    # RTL that passes 5.020 (this image) and 5.052 alike.  The benches are
+    # calibrated against 5.020; bump deliberately, not by runner drift.
+    runs-on: ubuntu-24.04
+    # 45 was too tight: the same tree ranged 39m44s..45m16s across runners
+    # and the slow draw hit the ceiling (run 43557054807).  60 gives the
+    # observed +/-15% runner spread room without masking real hangs.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Verilator
+        run: sudo apt-get update && sudo apt-get install -y verilator
+
+      - name: Core elaborates — no implicit nets, no undeclared names
+        # Quartus carries default_nettype none into core_top, so an undeclared
+        # name is a hard error there and a fifteen-minute compile dies; the
+        # sims never compile core_top or the CHIPSET at all, and Verilator
+        # itself only warns (%Warning-IMPLICIT).  Two Quartus runs and one
+        # silently-dead TVRAM later, this is the gate.
+        run: ./scripts/lint_core.sh
+
+      - name: Option ROMs — XROM and SCSI windows decode on the real Chipset
+        # Both benches drive guest reads at the Chipset's memory pins and
+        # check the low AND high data lanes, so they elaborate the whole
+        # core: the signature's odd byte rides the high lane, which is the
+        # failure mode the POST scan would hit first.
+        run: ./scripts/sim_roms.sh
+
+      - name: pc98_scsi_rom.hex is the assembled pc98_scsi_rom.asm, not a stale image
+        run: |
+          sudo apt-get update && sudo apt-get install -y nasm
+          ./scripts/check_scsi_rom.sh
+
+      - name: the SCSI service mounts flat/NHD/HDI/VHD images and states their geometry
+        # firmware/scsi_service.c itself, built for the host against a model
+        # of the pc98_scsi mailbox and the dataslot engine.
+        run: ./scripts/sim_scsi_fw.sh
+
+      - name: the floppy service mounts a 2HD D88 whole and reads every LBA back
+        # firmware/fdd_service.c itself, built for the host against a model
+        # of floppy.v's mgmt registers and the dataslot engine.
+        run: ./scripts/sim_fdd_fw.sh
+
+      - name: the drum encoder survives a long full-scale sample
+        run: |
+          cc -O1 -Wall -Werror -o enc_test scripts/rhythm_enc_test.c
+          ./enc_test --self
+
+      - name: SDRAM controller — integrity and single-port bandwidth
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_sdram_mp \
+            -Isim -Ifpga/core \
+            sim/tb_sdram_mp.sv sim/sdram_model.sv \
+            fpga/core/sdram_mp.sv \
+            -o tb --Mdir obj_mp
+          ./obj_mp/tb | tee mp.log
+          grep -q "RESULT: PASS" mp.log
+
+      - name: SDRAM controller — three-port contention bandwidth
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_sdram_load \
+            -Isim -Ifpga/core \
+            sim/tb_sdram_load.sv sim/sdram_model.sv \
+            fpga/core/sdram_mp.sv \
+            -o tbl --Mdir obj_load
+          ./obj_load/tbl | tee load.log
+          grep -q "RESULT: PASS" load.log
+      - name: SDRAM controller — shim handshake
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_sdram_shim \
+            -Isim -Ifpga/core \
+            sim/tb_sdram_shim.sv sim/sdram_model.sv \
+            fpga/core/sdram_shim.sv \
+            fpga/core/sdram_mp.sv \
+            -o tbs --Mdir obj_shim
+          ./obj_shim/tbs | tee shim.log
+          grep -q "RESULT: PASS" shim.log
+
+      - name: RAM.sv integration — sdram_mp
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_ram_ab \
+            -Isim -I$S -I$S/chipset/HDL \
+            sim/tb_ram_ab.sv sim/sdram_model.sv \
+            $S/chipset/HDL/RAM.sv $S/sdram_shim.sv $S/sdram_mp.sv \
+            -o r --Mdir obj_ram_ab
+          ./obj_ram_ab/r | tee ram_ab.log
+          grep -q "RESULT: PASS" ram_ab.log
+
+      - name: RAM.sv DMA-strobe regression — held writes, phase swept
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_ram_dma_wr \
+            -Isim -I$S -I$S/chipset/HDL \
+            sim/tb_ram_dma_wr.sv sim/sdram_model.sv \
+            $S/chipset/HDL/RAM.sv $S/sdram_shim.sv $S/sdram_mp.sv \
+            -o r --Mdir obj_dma
+          ./obj_dma/r | tee dma.log
+          grep -q "=== PASS ===" dma.log
+
+      - name: RAM.sv write order under a random DMA/CPU mix
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_ram_mix_stress \
+            -Isim -I$S -I$S/chipset/HDL \
+            sim/tb_ram_mix_stress.sv sim/sdram_model.sv \
+            $S/chipset/HDL/RAM.sv $S/sdram_shim.sv $S/sdram_mp.sv \
+            -o r --Mdir obj_mix
+          for s in 1 2 8 13; do
+            ./obj_mix/r +seed=$s +n=300000 | tee mix$s.log
+            grep -q "=== PASS tb_ram_mix_stress ===" mix$s.log
+          done
+
+      - name: Posted-write durability — no guest byte lost, normal and fast pace
+        run: |
+          S=fpga/core; K=$S/chipset/HDL; Z8=$S/z86
+          verilator --binary --timing -Wno-fatal --top-module tb_mem_perf \
+            --threads 4 -MAKEFLAGS OPT_FAST=-O2 \
+            -Isim -I$S -I$S/common -I$Z8 -I$K -I$K/i8288/HDL \
+            sim/tb_mem_perf.sv \
+            $K/RAM.sv $K/Ready.sv $K/ce_generator.sv $K/i8288/HDL/i8288.sv \
+            $S/sdram_shim.sv $S/sdram_mp.sv \
+            $S/pc98_gvram_seq.sv $S/pc98_grcg.sv $S/pc98_egc.sv $S/pc98_ems98.sv \
+            $S/pc98_gdc_mode2.sv \
+            $S/pc98_gvram_display.sv $S/pc98_video_timing.sv \
+            sim/sdram_board_model.sv sim/sdram_model.sv \
+            $Z8/z86_package.sv $Z8/fetch.sv $Z8/decode.sv \
+            $Z8/execute.sv $Z8/write_back.sv $Z8/regfile.sv \
+            $Z8/divider.sv $Z8/z86_cache.sv $Z8/z86.sv \
+            $S/pc98_cpu_bus_bridge.sv \
+            -o perf
+          ./obj_dir/perf | tee perf0.log
+          grep -q "=== PASS tb_mem_perf ===" perf0.log
+          ./obj_dir/perf +speed=3 +GRANT | tee perf3.log
+          grep -q "=== PASS tb_mem_perf ===" perf3.log
+          # An OUT must reach the bus before the next instruction's operand
+          # read: tiles loaded by OUT 7Eh, then a TCR read at once (3D Golf
+          # POLYSYS's mask loop). z86 decode used to issue the read first.
+          python3 tools/ops2prog.py sim/golden/streams/out_then_read.ops otr.hex
+          ./obj_dir/perf +cursor=otr.hex +cache +analog4=1 +pfdis +speed=1 | tee perfo.log
+          grep -q "=== PASS tb_mem_perf ===" perfo.log
+
+      - name: EMS windows (np21w io/emsio.c) onto the 286's extended memory
+        run: |
+          # tb_mem_perf with the shipping CPU (PM286, 8 MB): a byte through
+          # the C0000 window at t=1 page 0 reads back at linear 100000h and
+          # vice versa, IN 08E9h = 00 for t=1..8, FF otherwise; Ext None: FF.
+          IN_DOCKER=1 EMS_MDIR=obj_ems bash scripts/sim_ems.sh | tee ems.log
+          grep -q "RESULT: PASS" ems.log
+
+      - name: z86 instruction pairs and interrupts, free and with priced cache hits
+        run: |
+          # The paced settings run z86_cache priced (2 clocks + waits per
+          # 286 bus cycle): every regression must hold with the hits held
+          # back as well as with them free.
+          bash scripts/sim_z86_tests.sh
+          Z86_EXTRA="+pace +pacew=1" bash scripts/sim_z86_tests.sh
+
+      - name: z86_cache snoop and whole-line install races
+        run: |
+          # The FDC-DMA snoop contract, and a combine bank's line install
+          # against a store to another line at the same index (#1047 10 MHz).
+          bash scripts/sim_z86_cache_snoop.sh
+          bash scripts/sim_z86_cache_install.sh
+
+      - name: instruction costs against the 80286 data sheet (10 MHz), held to the baseline
+        run: |
+          # Prints measured CPU clocks per probe next to the data-sheet count;
+          # fails if any row's ratio moves more than 25% from
+          # sim/cycle_table_baseline.txt (update it with --update on purpose).
+          bash scripts/sim_cycle_table.sh --check 1
+
+      - name: the audio crossing keeps both words of a back-to-back pair
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_sync_fifo \
+            sim/tb_sync_fifo.sv fpga/core/sync_fifo.sv sim/stub_dcfifo.sv \
+            -o sf --Mdir obj_sf
+          ./obj_sf/sf | tee sf.log
+          grep -q "^PASS tb_sync_fifo" sf.log
+
+      - name: RTC rollover equivalence — pipelined vs nested cascade
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_rtc_roll \
+            -Isim sim/tb_rtc_roll.sv -o rtc --Mdir obj_rtc
+          ./obj_rtc/rtc | tee rtc.log
+          grep -q "=== PASS ===" rtc.log
+
+      - name: ROM image lands where it should (no address folding)
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_bios_map \
+            -Isim sim/tb_bios_map.sv -o m --Mdir obj_map
+          ./obj_map/m | tee map.log
+          grep -q "RESULT: PASS" map.log
+
+      - name: TVRAM keeps characters and attributes apart
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_tvram \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_tvram.sv fpga/core/pc98_tvram.sv \
+            -o v --Mdir obj_tv
+          ./obj_tv/v | tee tv.log
+          grep -q "RESULT: PASS" tv.log
+
+      - name: the CG window serves a glyph to the guest
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_cgwindow \
+            -Isim -I$S sim/tb_pc98_cgwindow.sv \
+            $S/pc98_cgwindow.sv $S/pc98_glyph_addr.sv $S/pc98_gaiji_ram.sv \
+            -o c --Mdir obj_cg
+          ./obj_cg/c | tee cg.log
+          grep -q "RESULT: PASS" cg.log
+
+      - name: a pulse survives the clock crossing
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pulse_cdc \
+            -Isim -Ifpga/core \
+            sim/tb_pulse_cdc.sv fpga/core/pulse_cdc.sv \
+            -o p --Mdir obj_cdc
+          ./obj_cdc/p | tee cdc.log
+          grep -q "RESULT: PASS" cdc.log
+
+      - name: glyphs come back out of SDRAM intact
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_font_sdram \
+            -Isim -I$S sim/tb_pc98_font_sdram.sv sim/sdram_model.sv \
+            $S/pc98_glyph_rowbuf.sv $S/pc98_glyph_addr.sv $S/pc98_gaiji_ram.sv \
+            $S/pc98_font_fetch.sv $S/sdram_mp.sv \
+            -o f --Mdir obj_fs
+          ./obj_fs/f | tee fs.log
+          grep -q "RESULT: PASS" fs.log
+
+      - name: the font port survives full contention
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_font_stress \
+            -Isim -I$S sim/tb_pc98_font_stress.sv sim/sdram_model.sv \
+            $S/pc98_glyph_rowbuf.sv $S/pc98_glyph_addr.sv $S/pc98_gaiji_ram.sv \
+            $S/pc98_font_fetch.sv $S/sdram_mp.sv \
+            -o s --Mdir obj_fstress
+          ./obj_fstress/s | tee fstress.log
+          grep -q "RESULT: PASS" fstress.log
+
+      - name: guest bus writes reach the screen as pixels, whole path real
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_pipeline \
+            -Isim -I$S sim/tb_pc98_pipeline.sv sim/sdram_model.sv \
+            $S/pc98_tvram.sv $S/pc98_glyph_rowbuf.sv $S/pc98_glyph_addr.sv \
+            $S/pc98_gaiji_ram.sv $S/pc98_font_ank.sv $S/pc98_font_fetch.sv \
+            $S/sdram_mp.sv \
+            $S/pc98_text_render.sv $S/pc98_video_timing.sv $S/pulse_cdc.sv \
+            -o p --Mdir obj_pipe
+          ./obj_pipe/p | tee pipe.log
+          grep -q "RESULT: PASS" pipe.log
+
+      - name: a text row's glyphs land in the buffer, kanji paired
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_glyph_rowbuf \
+            -Isim -Ifpga/core sim/tb_pc98_glyph_rowbuf.sv \
+            fpga/core/pc98_glyph_rowbuf.sv \
+            fpga/core/pc98_glyph_addr.sv fpga/core/pc98_gaiji_ram.sv \
+            fpga/core/pc98_font_ank.sv \
+            -o b --Mdir obj_rb
+          ./obj_rb/b | tee rb.log
+          grep -q "RESULT: PASS" rb.log
+
+      - name: the loader puts all 256 ANK glyphs (kana too) in the BRAM
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_font_dlmap \
+            -Isim -Ifpga/core sim/tb_pc98_font_dlmap.sv \
+            fpga/core/pc98_font_dlmap.sv fpga/core/pc98_font_ank.sv \
+            -o f --Mdir obj_fdl
+          ./obj_fdl/f | tee fdl.log
+          grep -q "RESULT: PASS" fdl.log
+
+      - name: glyph addresses match a real FONT.ROM
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_glyph_addr \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_glyph_addr.sv fpga/core/pc98_glyph_addr.sv \
+            -o g --Mdir obj_ga
+          ./obj_ga/g | tee ga.log
+          grep -q "RESULT: PASS" ga.log
+
+      - name: port 0x68 drives the ANK/kanji mode the row buffer honours
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gdc_mode1 \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_gdc_mode1.sv fpga/core/pc98_gdc_mode1.sv \
+            -o m --Mdir obj_m1
+          ./obj_m1/m | tee m1.log
+          grep -q "RESULT: PASS" m1.log
+
+      - name: port 0x6A takes the bit form and the 0x82-0x85 clock commands
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gdc_mode2 \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_gdc_mode2.sv fpga/core/pc98_gdc_mode2.sv \
+            -o m --Mdir obj_m2
+          ./obj_m2/m | tee m2.log
+          grep -q "RESULT: PASS" m2.log
+
+      - name: raster is the 640x400 one PC-98 software expects
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_video_timing \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_video_timing.sv fpga/core/pc98_video_timing.sv \
+            -o r --Mdir obj_ti
+          ./obj_ti/r | tee ti.log
+          grep -q "RESULT: PASS" ti.log
+
+      - name: the OSD's coordinates reach the OSD's window
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_osdwin \
+            -Isim -I$S sim/tb_pc98_osdwin.sv \
+            $S/pocket_video.sv $S/pc98_video_timing.sv \
+            fpga/apf/common.v \
+            -o w --Mdir obj_ow
+          ./obj_ow/w | tee ow.log
+          grep -q "^PASS" ow.log
+
+      - name: text plane draws what TVRAM says
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_text \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_text.sv fpga/core/pc98_text_render.sv \
+            -o x --Mdir obj_tx
+          ./obj_tx/x | tee tx.log
+          grep -q "RESULT: PASS" tx.log
+
+      - name: the first cell of a line is drawn, not lost to the blanking
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_firstcell \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_firstcell.sv fpga/core/pc98_text_render.sv \
+            -o q --Mdir obj_fc
+          ./obj_fc/q | tee fc.log
+          grep -q "RESULT: PASS" fc.log
+
+      - name: the boot beep reaches the speaker pin (ctr1, sysport bit3)
+        run: |
+          H=fpga/core/chipset/HDL
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_beep \
+            -Isim -I$H/i8253/HDL \
+            sim/tb_pc98_beep.sv \
+            $H/i8253/HDL/i8253.sv $H/i8253/HDL/i8253_Control_Logic.sv \
+            $H/i8253/HDL/i8253_Counter.sv \
+            -o b --Mdir obj_beep
+          ./obj_beep/b | tee beep.log
+          grep -q "RESULT: PASS" beep.log
+
+      - name: Set-2 keys translate to PC-98 make/break codes
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_kbd_ps2 \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_kbd_ps2.sv fpga/core/pc98_kbd_ps2.sv \
+            -o k --Mdir obj_kb
+          ./obj_kb/k | tee kb.log
+          grep -q "RESULT: PASS" kb.log
+
+      - name: Docked USB keyboard reports become Set-2 events
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_hid_to_ps2 \
+            -Isim -Ifpga/core \
+            sim/tb_hid_to_ps2.sv fpga/core/hid_to_ps2.sv \
+            -o h --Mdir obj_hid
+          ./obj_hid/h | tee hid.log
+          grep -q "RESULT: PASS" hid.log
+
+      - name: ITF bank switches on 0x043D and not on a glitch
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_itf_bank \
+            -Isim sim/tb_itf_bank.sv -o t --Mdir obj_itf
+          ./obj_itf/t | tee itf.log
+          grep -q "RESULT: PASS" itf.log
+
+      - name: crash trap survives the ITF hand-over (stub at 0000:0000)
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_itf_stubwin \
+            -Isim sim/tb_itf_stubwin.sv -o t --Mdir obj_stub
+          ./obj_stub/t | tee stub.log
+          grep -q "RESULT: PASS" stub.log
+
+      - name: keyboard 8251 answers the way the ROMs ask
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_kbd_8251 \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_kbd_8251.sv fpga/core/pc98_kbd_8251.sv \
+            -o k --Mdir obj_kbd
+          ./obj_kbd/k | tee kbd.log
+          grep -q "RESULT: PASS" kbd.log
+
+      - name: JTAG probe writes reach the 8251 as keystrokes
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_jtag_key \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_jtag_key.sv fpga/core/pc98_jtag_probe.sv \
+            fpga/core/pc98_kbd_inject.sv fpga/core/pc98_kbd_8251.sv \
+            -o jk --Mdir obj_jk
+          ./obj_jk/jk | tee jk.log
+          grep -q "RESULT: PASS" jk.log
+
+      - name: JTAG arming needs addr bit 7 (0x86 arms slot 6, bare 0x06 reads)
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_jtag_trig \
+            -Isim -Ifpga/core \
+            sim/tb_pc98_jtag_trig.sv fpga/core/pc98_jtag_probe.sv \
+            -o jt --Mdir obj_jt
+          ./obj_jt/jt | tee jt.log
+          grep -q "RESULT: PASS" jt.log
+
+      - name: the virtual keyboard's tables are sane
+        run: python3 scripts/check_vkb_layout.py
+
+      - name: no module input left dangling in core_top
+        run: python3 scripts/check_unconnected.py
+
+      - name: IRQ0 is an edge, not a level, on a timer pin latched high
+        run: |
+          S=fpga/core
+          H=$S/chipset/HDL
+          for tb in tb_pic_irq0_edge tb_pic_freeze_edge tb_pit_boot_seq tb_pic_cascade tb_pic_level_sfnm tb_i8253_mode3; do
+            verilator --binary --timing -Wno-fatal --top-module $tb \
+              -Isim -I$S -I$H -I$H/i8253/HDL -I$H/i8259/HDL \
+              sim/$tb.sv -o e --Mdir obj_$tb
+            ./obj_$tb/e | tee $tb.log
+            grep -q "RESULT: PASS\|PASS tb_" $tb.log
+          done
+
+      - name: the guest CPU's read timing at the real CE rates
+        run: |
+          S=fpga/core
+          H=$S/chipset/HDL
+          verilator --binary --timing -Wno-fatal --top-module tb_cpu_timing \
+            -Isim -I$S -I$H \
+            sim/tb_cpu_timing.sv sim/sdram_board_model.sv sim/sdram_model.sv \
+            $H/RAM.sv $H/ce_generator.sv $S/sdram_shim.sv $S/sdram_mp.sv \
+            -o c --Mdir obj_ct
+          ./obj_ct/c | tee ct.log
+          grep -q "RESULT: PASS" ct.log
+
+      - name: the GDC puts parameters where np21w puts them
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gdc \
+            -Isim -I$S sim/tb_pc98_gdc.sv $S/pc98_gdc.sv -o g --Mdir obj_gdc
+          ./obj_gdc/g | tee gdc.log
+          grep -q "PASS tb_pc98_gdc" gdc.log
+          # and as the slave -- the only GDC that draws (np21w gdc_work)
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gdc \
+            -GM=0 -Isim -I$S sim/tb_pc98_gdc.sv $S/pc98_gdc.sv -o g --Mdir obj_gdc_s
+          ./obj_gdc_s/g | tee gdc_s.log
+          grep -q "PASS tb_pc98_gdc" gdc_s.log
+
+      - name: the draw snapshot latches the bytes np21w's readers use
+        run: |
+          # The engine benches write draw_snap directly, so a wrong snap_src
+          # maps the engine perfectly while the machine ships the wrong PRAM
+          # bytes (TEXTW[2..7] rode para[26..31] while every bench stayed
+          # green). Drive the slave GDC's guest port, fill every PRAM field,
+          # drop a VECTE and check all 32 snapshot bytes through the real
+          # latch -- then retire and check the vectreset constants ride into
+          # the second VECTE (np21w gdc.c vectdraw's epilogue).
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gdc_snap \
+            -Isim -I$S sim/tb_pc98_gdc_snap.sv $S/pc98_gdc.sv -o sn --Mdir obj_gdcsnap
+          ./obj_gdcsnap/sn | tee gdcsnap.log
+          grep -q "PASS tb_pc98_gdc_snap" gdcsnap.log
+
+      - name: a stopped master GDC hides the text plane (INT 18h AH=0Dh)
+        run: |
+          # Dynamo's title: np21w gdc_work clears GDCSCRN_ENABLE on STOP,
+          # the core kept drawing the DOS banner. Real master GDC + gate.
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_text_gate \
+            -Isim -I$S sim/tb_pc98_text_gate.sv $S/pc98_gdc.sv \
+            $S/pc98_text_gate.sv -o tg --Mdir obj_tgate
+          ./obj_tgate/tg | tee tgate.log
+          grep -q "RESULT: PASS tb_pc98_text_gate" tgate.log
+
+      - name: the CRT interrupt follows np21w's vsyncint lifecycle, end to end
+        run: |
+          # Whole-PERIPHERALS bench: the real 8259 pair, the real raster, the
+          # real 0x64 arm and the real INTA vector path. Checks arm -> vblank
+          # -> INT 0x0A, that service consumes the arm, and that a masked
+          # (never-acknowledged) request is cancelled at the display edge
+          # and retried next frame -- np21w's screendisp path.
+          bash scripts/sim_crt_irq.sh | tee crt.log
+          grep -q "PASS tb_crt_irq" crt.log
+
+      - name: a text row starts on its own line, and a scroll moves the whole picture
+        run: |
+          bash scripts/sim_textframe.sh | tee tf.log
+          grep -q "PASS tb_pc98_textframe" tf.log
+
+      - name: the 71071's ports decode, and a transfer carries across 64 KB
+        run: |
+          S=fpga/core; H=$S/chipset/HDL
+          python3 - > per.list <<'PY'
+          import re
+          for f in re.findall(r'(?:SYSTEM)?VERILOG_FILE "?([^"\n]+?)"?$', open('fpga/ap_core.qsf').read(), re.M):
+              if f.endswith(('.v', '.sv')) and '/apf/' not in f: print('fpga/' + f)
+          print('fpga/apf/common.v')
+          PY
+          D=$(sed -n 's/^[[:space:]]*set_global_assignment.*VERILOG_MACRO "\(.*\)"/\1/p' fpga/config.tcl | tr '\n' ' ' | sed 's/ /+/g')
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_dma_decode \
+            +define+$D -Isim -I$S -I$H -I$S/z86 -I$H/i8288/HDL -I$H/i8253/HDL -I$H/i8259/HDL \
+            -I$H/upd71071/HDL -I$H/ps2_keyboard/HDL -I$S/common -I$S/audio \
+            -I$S/sound/jt12/hdl -I$S/sound/jt12/hdl/adpcm -I$S/sound/jt12/jt49/hdl \
+            sim/tb_pc98_dma_decode.sv $(cat per.list) \
+            sim/stub_altsyncram.sv sim/stub_vhdl.sv sim/stub_pll.sv \
+            sim/stub_dcfifo.sv sim/stub_sld_virtual_jtag.sv -o dd --Mdir obj_dmadec
+          ./obj_dmadec/dd | tee dmadec.log
+          grep -q "^PASS: all checks" dmadec.log
+
+      - name: the PC-98 FDC ports land on floppy.v's register file
+        run: |
+          S=fpga/core
+          # -I$S/common because the bench now instantiates the REAL floppy.v
+          # and drives the BIOS's own sequence through it, rather than checking
+          # the mapping against an imagined controller.
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_fdc_glue \
+            -Isim -I$S -I$S/common \
+            sim/tb_pc98_fdc_glue.sv $S/pc98_fdc_glue.sv \
+            sim/tb_fdd_dma_model.sv -o fg --Mdir obj_fdcglue
+          ./obj_fdcglue/fg | tee fdcglue.log
+          grep -q "PASS tb_pc98_fdc_glue" fdcglue.log
+
+      - name: the FDC answers what it cannot do, and stops where it should
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_fdc_errors \
+            $S/common/floppy.v $S/common/simple_fifo.v sim/tb_fdc_errors.sv \
+            -o fe --Mdir obj_fdcerr
+          ./obj_fdcerr/fe | tee fdcerr.log
+          grep -q "PASS tb_fdc_errors" fdcerr.log
+          verilator --binary --timing -Wno-fatal --top-module tb_floppy_format \
+            -I$S $S/common/floppy.v $S/common/simple_fifo.v \
+            $S/sdram_shim.sv $S/sdram_mp.sv sim/sdram_model.sv \
+            $S/pc98_fdd_ramimg.sv $S/softcpu_mgmt_arb.sv \
+            sim/stub_dcfifo.sv sim/stub_sld_virtual_jtag.sv \
+            sim/tb_floppy_format.sv -o ff --Mdir obj_fdcfmt
+          ./obj_fdcfmt/ff | tee fdcfmt.log
+          grep -q "tb_floppy_format: ALL PASS" fdcfmt.log
+
+      - name: the 71071 must not lose a register write to the strobe tail
+        run: |
+          # The third deadlock: pc98_cpu_bus_bridge arms the next access inside
+          # the i8288's write-strobe tail, so the address/data on the pins
+          # (and the DMAC's chip select) can switch to the next cycle's
+          # before IOW rises. The 71071's write pulse used to be cancelled
+          # by the CS blip -- a lost 0x15 unmask left the FDC's DRQ pending
+          # against a masked channel and the DMAC parked in SI forever
+          # (SuperDepth's 6-36 s in-game freeze). The bench runs the real
+          # BUS_ARBITER (real 71071 on its own 92/201 clock, real grant
+          # chain) with Peripherals' DRQ shaper verbatim, under both tail
+          # shapes, both FDC transfer modes and all four CPU speeds.
+          bash scripts/sim_fdc_si_stall.sh | tee fdc_si_stall.log
+          test "$(grep -c ': PASS$' fdc_si_stall.log)" = 16
+
+      - name: a guest OUT parked across a DMA grant cannot land inside DACK
+        run: |
+          # The floppy-write 0x20 byte (SuperDepth's FAT corruption): the
+          # bridge arms OUT 00h,20h (the IRQ0 EOI) in the half-CE before
+          # AEN rises, the 8288 parks the command through the grant, and
+          # the old AEN fell with the 71071's HRQ -- half a DMA clock
+          # before its DACK -- so the parked IOW fired inside the DACK
+          # window, re-latched write_to_fdd, and floppy.v took 0x20 as
+          # the DMA byte. Real bridge + real BUS_ARBITER/8288/71071/READY,
+          # Peripherals' write_to_fdd and ack equations verbatim; all
+          # four CPU speeds, two seeds each.
+          bash scripts/sim_fdc_dma_iow_stray.sh | tee fdc_iow_stray.log
+          test "$(grep -c ': PASS$' fdc_iow_stray.log)" = 8
+
+      - name: the 71071 request-side snapshot packs the layout the hunt decodes
+        run: |
+          S=fpga/core
+          # The run#977 freeze was decoded against a dbg_mask layout that
+          # never reached the metal: a 19-bit concat into a [22:0] port
+          # (zero-extension) stacked with a 36-bit concat into a [31:0]
+          # port (truncation) shipped shifted fields -- bit23 read as
+          # autoinit[3] was actually dreq_sense_active_low. The bench
+          # drives the real register-write path and pins every field at
+          # its documented position in probe slot 0xA8.
+          H=$S/chipset/HDL
+          U=$H/upd71071/HDL
+          verilator --binary --timing -Wno-fatal --top-module tb_71071_dbgmask \
+            -I$H -I$U \
+            sim/tb_71071_dbgmask.sv \
+            $U/upd71071.sv $U/upd71071_Bus_Control_Logic.sv \
+            $U/upd71071_Priority_Encoder.sv \
+            $U/upd71071_Address_And_Count_Registers.sv \
+            $U/upd71071_Timing_And_Control.sv \
+            -o dm --Mdir obj_dbgmask
+          ./obj_dbgmask/dm | tee dbgmask.log
+          grep -q "PASS tb_71071_dbgmask" dbgmask.log
+
+      - name: the wedge triggers catch poll, DRQ-stall and wild fetches
+        run: |
+          # Unit-level copy of core_top's detector block (horizon
+          # narrowed): liveness on the fetch cursor, the poll-trap window
+          # (slot 0x87), the FDC DRQ-stall level, and the run#977 wild-
+          # fetch trigger -- a cursor bouncing inside the IVT moves the
+          # whole time, so only the zone check can catch it, and the f0
+          # term must stay stripped (a port-0xF0 write is legitimate).
+          verilator --binary --timing -Wno-fatal --top-module tb_wedge_trig \
+            sim/tb_wedge_trig.sv -o wt --Mdir obj_wtrig
+          ./obj_wtrig/wt | tee wedge_trig.log
+          grep -q "PASS tb_wedge_trig" wedge_trig.log
+
+      - name: the reboot catch freezes the trail and the witness names the source
+        run: |
+          # Unit-level copy of the spontaneous-reboot catch: the reset-
+          # source witness (sticky rise map over reset_wire's eight terms,
+          # cleared by wr 0x8A 0x01), the FFF0 reboot freeze (the seam
+          # entry lands as the last tlog record and the POST that follows
+          # records nothing), pc_hist trail survival through the reset and
+          # the POST's own OUT 0F0h (the old wipe-race), the walk case
+          # (rings freeze, witness stays dark) and the slot-0x06 re-arm
+          # guard under a parked reset vector.
+          verilator --binary --timing -Wno-fatal --top-module tb_rst_witness \
+            sim/tb_rst_witness.sv -o rw --Mdir obj_rwit
+          ./obj_rwit/rw | tee rst_witness.log
+          grep -q "PASS tb_rst_witness" rst_witness.log
+
+      - name: a sub-period PLL unlock blip cannot reboot the guest
+        run: |
+          # Unit-level copy of the spontaneous-reboot FIX: RESET is the raw
+          # analog 'locked' output of two PLLs, and the guest's stretch
+          # flops used to take it on an async set -- so a nanosecond blip
+          # between clk_chipset posedges cold-booted the machine while the
+          # posedge-sampled witness stayed dark (the SuperDepth reboot,
+          # seen=0x00).  The terms now run through synch_3: the blip is
+          # still caught by the 0x9D raw-reset witness (raw++ real+0) but
+          # the guest never resets; a sustained unlock still does.
+          verilator --binary --timing -Wno-fatal --top-module tb_rst_glitch \
+            sim/tb_rst_glitch.sv -o rg --Mdir obj_rgli
+          ./obj_rgli/rg | tee rst_glitch.log
+          grep -q "PASS tb_rst_glitch" rst_glitch.log
+
+      - name: the RAM image survives flushes, resets and switching in the middle of things
+        run: |
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_fdd_ramimg \
+            -Isim -Ifpga/core sim/tb_pc98_fdd_ramimg.sv fpga/core/pc98_fdd_ramimg.sv \
+            sim/stub_dcfifo.sv -o tb_pc98_fdd_ramimg --Mdir obj_fddramimg
+          ./obj_fddramimg/tb_pc98_fdd_ramimg | tee fddramimg.log
+          grep -q "ALL PASS" fddramimg.log
+
+      - name: RAM-image serve keeps sector bytes in order under firmware mgmt traffic
+        run: |
+          S=fpga/core
+          # The whole serve chain against the REAL six-port SDRAM
+          # controller and model, with a display-fetch-shaped contender on
+          # port D and firmware-traffic collisions on the mgmt bus:
+          # pc98_fdd_ramimg pushes FIFO bytes through softcpu_mgmt_arb while floppy.v
+          # drains them through the DMA model, multi-sector reads included
+          # (the fill/drain alternation a sequential file load takes).
+          # Without the softcpu_mgmt_arb strobe fence the firmware reads arrive as
+          # nibble-F FIFO pops and the sector lands rotated; a push that
+          # presents the shared SDRAM read register combinationally loses
+          # the half-cycle race and lands the previous transaction's word.
+          verilator --binary --timing -Wno-fatal --top-module tb_ramimg_fdc \
+            -Isim \
+            $S/common/floppy.v $S/common/simple_fifo.v \
+            $S/softcpu_mgmt_arb.sv $S/pc98_fdd_ramimg.sv \
+            $S/sdram_shim.sv $S/sdram_mp.sv sim/sdram_model.sv \
+            sim/stub_dcfifo.sv sim/tb_fdd_dma_model.sv \
+            sim/tb_ramimg_fdc.sv -o rf --Mdir obj_ramimgfdc
+          ./obj_ramimgfdc/rf | tee ramimgfdc.log
+          grep -q "PASS tb_ramimg_fdc" ramimgfdc.log
+
+      - name: FDD Turbo off turns the disk (2HD 20.8 ms slots, rotational latency)
+        run: |
+          S=fpga/core
+          # floppy.v's rotation model at the real clk_chipset rate: 8
+          # consecutive sectors one slot apart, single reads that wait for
+          # their sector, a slow fill that does not cost a revolution, READ
+          # ID at the next header, ND/MA after two index pulses, a quick
+          # recalibrate of an absent unit -- and FDD Turbo keeping the old
+          # fast path.
+          verilator --binary --timing -Wno-fatal --top-module tb_fdd_rot \
+            -Isim $S/common/floppy.v $S/common/simple_fifo.v \
+            sim/tb_fdd_dma_model.sv sim/tb_fdd_rot.sv -o rot --Mdir obj_fddrot
+          ./obj_fddrot/rot | tee fddrot.log
+          grep -q "PASS tb_fdd_rot" fddrot.log
+
+      - name: the SCSI register window indexes and increments like the board
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_scsi \
+            -Isim -I$S sim/tb_pc98_scsi.sv $S/pc98_scsi.sv -o sc --Mdir obj_scsi
+          ./obj_scsi/sc | tee scsi.log
+          grep -q "PASS tb_pc98_scsi" scsi.log
+
+      - name: the uPD4990 calendar reads back through the BIOS's INT 1Ch sequence
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_upd4990 \
+            -Isim -I$S sim/tb_pc98_upd4990.sv $S/pc98_upd4990.sv -o rtc --Mdir obj_rtc
+          ./obj_rtc/rtc | tee rtc.log
+          grep -q "PASS tb_pc98_upd4990" rtc.log
+
+      - name: the bus mouse's second 8255 matches np21w's mouseif
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_busmouse \
+            -Isim -I$S sim/tb_pc98_busmouse.sv $S/pc98_busmouse.sv -o bm --Mdir obj_bm
+          ./obj_bm/bm | tee bm.log
+          grep -q "RESULT: PASS" bm.log
+
+      - name: the mouse source captures, scales and merges correctly
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_mouse_src \
+            -Isim -I$S sim/tb_pc98_mouse_src.sv $S/pc98_mouse_src.sv \
+            -o ms --Mdir obj_ms
+          ./obj_ms/ms | tee ms.log
+          grep -q "RESULT: PASS" ms.log
+
+      - name: the OPNA's port window and register router match np21w
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_opna \
+            -Isim -I$S -I$S/sound/jt12/hdl -I$S/sound/jt12/hdl/adpcm \
+            -I$S/sound/jt12/jt49/hdl \
+            sim/tb_pc98_opna.sv $S/pc98_opna.sv -o op --Mdir obj_opna
+          ./obj_opna/op | tee opna.log
+          grep -q "PASS tb_pc98_opna" opna.log
+
+      - name: the OPNA output is silent after reset, pitched right and never wraps
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_fm_replay \
+            -Isim -I$S -I$S/sound/jt12/hdl -I$S/sound/jt12/hdl/adpcm \
+            -I$S/sound/jt12/jt49/hdl \
+            sim/tb_fm_replay.sv $S/pc98_opna.sv -o fr --Mdir obj_fr
+          ./obj_fr/fr | tee fr.log
+          grep -q "PASS tb_fm_replay" fr.log
+
+      - name: the GRCG's three operations match np21w's expressions
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_grcg \
+            -Isim -I$S sim/tb_pc98_grcg.sv $S/pc98_grcg.sv -o gr --Mdir obj_grcg
+          ./obj_grcg/gr | tee grcg.log
+          grep -q "PASS tb_pc98_grcg" grcg.log
+
+      - name: one guest GVRAM access becomes the right several to memory
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gvram_seq \
+            -Isim -I$S sim/tb_pc98_gvram_seq.sv $S/pc98_gvram_seq.sv \
+            $S/pc98_egc.sv -o gs --Mdir obj_gseq
+          ./obj_gseq/gs | tee gseq.log
+          grep -q "PASS tb_pc98_gvram_seq" gseq.log
+          # and with the posted GRCG RMW write core_top ships (PWPOST)
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gvram_seq \
+            -GPW=1 -Isim -I$S sim/tb_pc98_gvram_seq.sv $S/pc98_gvram_seq.sv \
+            $S/pc98_egc.sv -o gs --Mdir obj_gseq_pw
+          ./obj_gseq_pw/gs | tee gseq_pw.log
+          grep -q "PASS tb_pc98_gvram_seq" gseq_pw.log
+
+      - name: the RMW line buffer against a flat model, random guest and service ops
+        # The Chipset's own parameters over both memory ports with random
+        # latencies: write-back, prefetch, plane-window aliases, 00/FF
+        # short-circuits and service ops racing a guest write.
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_gvram_rmwbuf \
+            -Isim -I$S sim/tb_gvram_rmwbuf.sv $S/pc98_gvram_seq.sv \
+            $S/pc98_egc.sv -o rb --Mdir obj_rmwbuf
+          ./obj_rmwbuf/rb | tee rmwbuf.log
+          grep -q "PASS tb_gvram_rmwbuf" rmwbuf.log
+
+      - name: the service-channel launch captures the trigger's own byte
+        # Boots the REAL softcpu_subsystem (picorv32 + sprom + launch block)
+        # on an injected micro-program and proves ST_WDATA=0xFF followed by
+        # ST_TRIG=1 launches a clean non-raw write -- the wdata-lag theory
+        # behind the raw-armed WDAT witness. Runs from fpga/ so the ROM's
+        # ../firmware/firmware.vh default resolves; fw_wr overwrites it.
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style \
+            --top-module tb_softcpu_trig \
+            -Isim -I$S -I$S/common -Ifpga/apf \
+            sim/tb_softcpu_trig.sv sim/stub_altsyncram.sv sim/stub_vhdl.sv \
+            sim/stub_pll.sv fpga/apf/common.v \
+            $S/softcpu_subsystem.sv $S/pc98_gdc_draw.sv $S/picorv32.v $S/sprom.v \
+            $S/softcpu_fdd_bridge.sv -o st --Mdir obj_strig
+          cd fpga && ../obj_strig/st | tee ../strig.log
+          grep -q "RESULT: PASS" ../strig.log
+
+      - name: the shipped firmware never stores a non-1/2 to the trigger
+        # Boots the REAL firmware.vh (the sprom default) and drives two
+        # slave-channel WDAT ops through gdc_draw_*; every store into
+        # 0x5000_0008 must carry exactly 1 or 2. A TDS ack/done model lets
+        # boot reach the poll loop. Exonerates (or convicts) the firmware
+        # side of the raw-armed WDAT witness seen on hardware.
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style \
+            --top-module tb_softcpu_fw \
+            -Isim -I$S -I$S/common -Ifpga/apf \
+            sim/tb_softcpu_fw.sv sim/stub_altsyncram.sv sim/stub_vhdl.sv \
+            sim/stub_pll.sv fpga/apf/common.v \
+            $S/softcpu_subsystem.sv $S/pc98_gdc_draw.sv $S/picorv32.v $S/sprom.v \
+            $S/softcpu_fdd_bridge.sv -o fw --Mdir obj_fw
+          cd fpga && ../obj_fw/fw | tee ../fwtrig.log
+          grep -q "RESULT: PASS" ../fwtrig.log
+
+      - name: the hardware LINE engine draws np21w's gdcsub_vectl dot for dot
+        # sim/host/gdc_draw_host.cpp: the shipped gdc_service.c (host build,
+        # register proxies) driving the Verilated pc98_gdc_draw, every line
+        # checked against np21w's vectl/gdcpset on a second VRAM -- plain,
+        # GRCG RMW/TDW and EGC, all octants, random patterns and clip.
+        # Then the real firmware.vh on picorv32 in softcpu_subsystem: random
+        # LINE commands through gdc_draw_*, VRAM against an SV port of np21w.
+        run: |
+          bash scripts/sim_gdc_draw.sh 120000 1 | tee gdcdraw.log
+          grep -q "RESULT: PASS" gdcdraw.log
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style \
+            --top-module tb_softcpu_gdcdraw \
+            -Isim -I$S -I$S/common -Ifpga/apf \
+            sim/tb_softcpu_gdcdraw.sv sim/stub_altsyncram.sv sim/stub_vhdl.sv \
+            sim/stub_pll.sv fpga/apf/common.v \
+            $S/softcpu_subsystem.sv $S/pc98_gdc_draw.sv $S/picorv32.v $S/sprom.v \
+            $S/softcpu_fdd_bridge.sv -o gl --Mdir obj_gdcdraw
+          cd fpga && ../obj_gdcdraw/gl +n=200 | grep -v LAUNCH | tee ../gdcdraw_fw.log
+          grep -q "RESULT: PASS" ../gdcdraw_fw.log
+
+      - name: the hard disk mounts only on a slot-5 bind, re-mounts on a re-bind, and ejects from the OSD
+        # Boots the REAL firmware.vh with slot 5's persisted pick in the
+        # datatable and no update event: nothing may mount. Then a bind
+        # mounts, a same-size re-bind drops and re-mounts, and a re-bind
+        # with no file leaves the drive empty -- the floppy model. The OSD
+        # Hard Disk row ejects: NOT READY until the next re-bind.
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style \
+            --top-module tb_softcpu_hdd \
+            -Isim -I$S -I$S/common -Ifpga/apf \
+            sim/tb_softcpu_hdd.sv sim/stub_altsyncram.sv sim/stub_vhdl.sv \
+            sim/stub_pll.sv fpga/apf/common.v \
+            $S/softcpu_subsystem.sv $S/pc98_gdc_draw.sv $S/picorv32.v $S/sprom.v \
+            $S/softcpu_fdd_bridge.sv -o hd --Mdir obj_hdd
+          cd fpga && ../obj_hdd/hd | tee ../hddbind.log
+          grep -q "RESULT: PASS" ../hddbind.log
+
+      - name: the graphics fetch shows what the slave GDC's partitions say
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_gvram_display \
+            -Isim -I$S sim/tb_pc98_gvram_display.sv $S/pc98_gvram_display.sv \
+            -o gd --Mdir obj_gdisp
+          ./obj_gdisp/gd | tee gdisp.log
+          grep -q "PASS tb_pc98_gvram_display" gdisp.log
+
+      - name: SuperDepth's Clear! wipe shows np21w's whole-frame PRAM, no seam
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal -DNEW_RTL \
+            --top-module tb_gvram_depth_wipe \
+            -Isim -I$S sim/tb_gvram_depth_wipe.sv $S/pc98_gvram_display.sv \
+            -o dw --Mdir obj_dwipe
+          ./obj_dwipe/dw | tee dwipe.log
+          grep -q "PASS tb_gvram_depth_wipe" dwipe.log
+
+      - name: the EGC's colour, raster ops and access page match np21w
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_pc98_egc \
+            -Isim -I$S sim/tb_pc98_egc.sv $S/pc98_gvram_seq.sv \
+            $S/pc98_egc.sv -o eg --Mdir obj_egc
+          ./obj_egc/eg | tee egc.log
+          grep -q "PASS tb_pc98_egc" egc.log
+
+      - name: guest writes to 0x4A0-0x4AF strobe the EGC register file
+        run: |
+          # Whole-PERIPHERALS bench: the guest's io write rides the real
+          # BUS_ARBITER into the real decode. Guards the release-edge bug
+          # where an iorq-qualified egc_cs made egc_wr unreachable, dropping
+          # every guest EGC register write on hardware (EGCVIEW).
+          bash scripts/sim_egc_iow.sh | tee egciow.log
+          grep -q "PASS tb_pc98_egc_iow" egciow.log
+
+      - name: CE generator makes the frequencies the speed menu names
+        run: |
+          H=fpga/core/chipset/HDL
+          verilator --binary --timing -Wno-fatal --top-module tb_ce_rates \
+            -Isim -I$H sim/tb_ce_rates.sv $H/ce_generator.sv \
+            -o ce --Mdir obj_ce
+          ./obj_ce/ce | tee ce.log
+          grep -q "PASS tb_ce_rates" ce.log
+
+      - name: RAM.sv integration at board timing (antiphase device clock)
+        run: |
+          S=fpga/core
+          verilator --binary --timing -Wno-fatal --top-module tb_ram_ab_ph \
+            -Isim -I$S -I$S/chipset/HDL \
+            sim/tb_ram_ab_ph.sv sim/sdram_model.sv sim/sdram_board_model.sv \
+            $S/chipset/HDL/RAM.sv $S/sdram_shim.sv $S/sdram_mp.sv \
+            -o p --Mdir obj_ph
+          ./obj_ph/p | tee ram_ph.log
+          grep -q "RESULT: PASS" ram_ph.log
+
+  firmware:
+    # firmware.vh is committed and the Quartus build $readmemh's it, so nothing
+    # rebuilds it automatically: edit the C, forget to run make, and the
+    # bitstream would silently ship a stale softcore ROM. firmware/firmware.stamp
+    # (written by make) holds the hash of the sources it was built from, and the
+    # first step compares.
+    #
+    # What the rest proves: the firmware compiles and links under the
+    # runner's clang, and the image carries no div/rem -- the softcore is
+    # ENABLE_MUL(1)/ENABLE_DIV(0), so one would be an illegal-instruction
+    # trap. -march=rv32i_zmmul puts div outside the ISA entirely (a stray `/`
+    # fails at ld.lld, not on hardware), which is also what keeps instruction
+    # selection identical between this clang and the Homebrew LLVM the
+    # committed image is built with; nodiv-verify disassembles to prove it.
+    # The runner's clang comes without lld, so install the linker and the
+    # LLVM binutils or the job dies at the link.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: firmware.vh was built from these sources
+        run: python3 scripts/firmware_stamp.py --check
+
+      - name: Install LLVM linker and binutils
+        run: sudo apt-get update && sudo apt-get install -y lld llvm
+
+      - name: firmware builds with no div/rem -- the softcore has no divider
+        run: make -C firmware nodiv-verify
+
+  quartus:
+    # Quartus Prime Lite in the raetro/quartus:pocket image -- THE bitstream
+    # build. Lite covers this Cyclone V and needs no license file, so the
+    # staging job, the ghcr wine image, the FlexLM hostid dance and the
+    # Windows runner all go away. The quartus-win job this replaces kept
+    # crashing quartus_map/quartus_fit with access violations; a Linux
+    # container is Quartus's saner home anyway. The incremental-db cache
+    # is deliberately NOT carried over: a restored db pinned partitions
+    # badly enough to inflate the fitter count past the device twice in
+    # one day (170012 at 1850-1880 against a ~1800-LAB design). A clean
+    # compile is slower but always means what it says.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # build_id_gen.tcl stamps the MIF with the last commit touching
+          # fpga/ or firmware/; a depth-1 clone cannot see past HEAD.
+          fetch-depth: 0
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -a -f || true
+
+      - name: Pull Quartus image
+        run: docker pull "$QUARTUS_IMAGE"
+
+      - name: Build profile
+        run: |
+          bash scripts/ci_profile.sh "$PROFILE"
+          if [ "$PROFILE" = debug ]; then
+            # the firmware follows ENABLE_OPNA, so this profile needs its own
+            sudo apt-get update && sudo apt-get install -y clang lld llvm
+            make -C firmware clean all
+          fi
+
+      - name: Compile (quartus_sh --flow compile)
+        id: compile
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/work -w /work/fpga \
+            "$QUARTUS_IMAGE" bash -lc '
+              set -e
+              Q=""
+              for p in /opt/intelFPGA/quartus /opt/quartus /usr/local/quartus /opt/intelFPGA_lite /opt/altera; do
+                f=$(find "$p" -maxdepth 3 -name quartus_sh 2>/dev/null | head -1)
+                if [ -n "$f" ]; then Q=$(dirname "$f"); break; fi
+              done
+              if [ -z "$Q" ]; then echo "ERROR: quartus_sh not found"; exit 1; fi
+              echo "using quartus at $Q"
+              export PATH="$Q:$PATH"
+              export LD_LIBRARY_PATH="$Q:${LD_LIBRARY_PATH:-}"
+              quartus_sh --version
+              # pipefail: the compile exit status flows through tee/grep --
+              # the old pipeline reported "success" through a failed fitter
+              # and let the STA step trip over the missing netlist instead.
+              # NOTE: no apostrophes inside this single-quoted bash -lc block;
+              # one ends the quote early and the host shell eats the rest.
+              set -o pipefail
+              # Internal/Fatal Errors are flaky and do not reproduce on
+              # retry; unfittable designs and HDL errors are deterministic
+              # and must not be retried into a second identical failure.
+              for attempt in 1 2; do
+                if quartus_sh --flow compile ap_core 2>&1 \
+                     | tee "compile_$attempt.log" \
+                     | { grep --line-buffered -vE "^\s*Info" || true; }; then
+                  break
+                fi
+                [ "$attempt" = 2 ] && exit 1
+                grep -qE "Internal Error|Fatal Error" "compile_$attempt.log" || exit 1
+                echo "::warning::quartus internal error on attempt $attempt; retrying"
+              done
+            '
+
+      - name: SDRAM interface is actually timed (not just "green")
+        if: always()
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/work -w /work/fpga \
+            -v "$GITHUB_WORKSPACE/scripts":/repo-scripts:ro \
+            "$QUARTUS_IMAGE" bash -lc '
+              set -e
+              Q=""
+              for p in /opt/intelFPGA/quartus /opt/quartus /usr/local/quartus /opt/intelFPGA_lite /opt/altera; do
+                f=$(find "$p" -maxdepth 3 -name quartus_sta 2>/dev/null | head -1)
+                if [ -n "$f" ]; then Q=$(dirname "$f"); break; fi
+              done
+              if [ -z "$Q" ]; then echo "ERROR: quartus_sta not found"; exit 1; fi
+              export PATH="$Q:$PATH"
+              export LD_LIBRARY_PATH="$Q:${LD_LIBRARY_PATH:-}"
+              quartus_sta -t /repo-scripts/check_sdram_paths.tcl ap_core
+            '
+
+      - name: Detailed STA of the CPU-domain violations
+        if: always()
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE":/work -w /work/fpga \
+            -v "$GITHUB_WORKSPACE/scripts":/repo-scripts:ro \
+            "$QUARTUS_IMAGE" bash -lc '
+              set -e
+              Q=""
+              for p in /opt/intelFPGA/quartus /opt/quartus /usr/local/quartus /opt/intelFPGA_lite /opt/altera; do
+                f=$(find "$p" -maxdepth 3 -name quartus_sta 2>/dev/null | head -1)
+                if [ -n "$f" ]; then Q=$(dirname "$f"); break; fi
+              done
+              export PATH="$Q:$PATH"
+              export LD_LIBRARY_PATH="$Q:${LD_LIBRARY_PATH:-}"
+              quartus_sta -t /repo-scripts/sta_cpu_paths.tcl ap_core || true
+              quartus_sta -t /repo-scripts/sta_74a_paths.tcl ap_core || true
+              ls -la sta_*.txt 2>/dev/null || true
+            '
+
+      - name: Show fit summary
+        if: always()
+        run: |
+          grep -A14 "Logic utilization" fpga/output_files/ap_core.fit.rpt 2>/dev/null | head -4 || true
+          grep -E "Total (registers|block memory bits|RAM Blocks|DSP Blocks|PLLs)" \
+            fpga/output_files/ap_core.fit.rpt 2>/dev/null || true
+          grep -E "Flow Status|Successful|failed" \
+            fpga/output_files/ap_core.fit.rpt 2>/dev/null || true
+          ls -la fpga/output_files/ 2>/dev/null || true
+
+      - name: Annotate fit, timing and errors (readable through the API)
+        if: always()
+        run: |
+          # Job logs live on blob storage some sessions cannot reach; check-run
+          # annotations come back through api.github.com. One notice carries
+          # the fit and the worst slacks, one error the first compile errors.
+          enc() { sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}'; }
+          R=fpga/output_files
+          {
+            grep -E "Logic utilization|Total LABs|Total registers|Total block memory bits|M10K|Fitter Status" $R/ap_core.fit.rpt 2>/dev/null | head -8
+            for f in $R/ap_core.sta.summary; do
+              [ -f "$f" ] && awk '/^Type/{t=$0} /^Slack/{print t " -> " $0}' "$f" | sort -t: -k3 -g | head -6
+            done
+          } | enc > /tmp/fit.txt || true
+          [ -s /tmp/fit.txt ] && echo "::notice title=fit and timing::$(cat /tmp/fit.txt)"
+          # The biggest entities (ALMs needed), for deciding what to park.
+          python3 - "$R/ap_core.fit.rpt" > /tmp/ent.txt <<'PY' || true
+          import re, sys
+          rows, on = [], False
+          for l in open(sys.argv[1], errors="ignore"):
+              if "Fitter Resource Utilization by Entity" in l: on = True; continue
+              if on and rows and l.strip() == "": break
+              if on and l.startswith(";") and "|" in l:
+                  c = [x.strip() for x in l.strip().strip(";").split(";")]
+                  try: alm = float(c[1].split("(")[0].replace(",", ""))
+                  except Exception: continue
+                  rows.append((alm, c[0].replace("|", "").strip()[:60]))
+          top = sorted(rows, reverse=True)
+          shown = top[:80] + [r for r in top[80:] if "sld" in r[1].lower() or "jtag" in r[1].lower()]
+          for alm, name in shown:
+              print(f"{alm:8.1f} {name}")
+          PY
+          [ -s /tmp/ent.txt ] && echo "::notice title=entities by ALM::$(enc < /tmp/ent.txt)"
+          grep -hE "^(Error|Critical Warning)|Internal Error|Fatal Error|Cannot fit|Can.t fit" fpga/compile_*.log 2>/dev/null \
+            | grep -vE "^\s*Info" | head -12 | enc > /tmp/err.txt || true
+          [ -s /tmp/err.txt ] && echo "::error title=quartus errors::$(cat /tmp/err.txt)"
+          true
+
+      - name: Upload bitstream and reports
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.PROFILE == 'release' && 'bitstream-release' || 'bitstream' }}
+          if-no-files-found: error
+          path: |
+            fpga/output_files/*.sof
+            fpga/output_files/*.rbf
+            fpga/output_files/*.summary
+
+      # Apart from the bitstream, and always: a compile or an SDRAM check that
+      # failed is when the reports are wanted.
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: reports-${{ env.PROFILE }}
+          if-no-files-found: ignore
+          path: |
+            fpga/compile_*.log
+            fpga/output_files/*.rpt
+            fpga/output_files/*.summary
+            fpga/output_files/*.smsg
+            fpga/sta_*.txt
+
+      # After the upload: a build that misses timing keeps its reports, but the
+      # run is red and no installable package comes out of it.
+      - name: Timing is met (every clock, every corner)
+        run: python3 scripts/check_timing.py fpga/output_files/ap_core.sta.summary
+
+  package:
+    # The installable core. Its own job so that it needs every gate: a red sim,
+    # a stale firmware.vh or missed timing leaves the bitstream to look at and
+    # nothing to install. (PR and debug runs have no release bitstream.)
+    needs: [sim, firmware, quartus]
+    if: github.event_name != 'pull_request' && (inputs.profile || 'release') == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch the bitstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" -n bitstream-release -D bitstream
+
+      - name: Package the core for the SD card
+        run: |
+          SOURCE_COMMIT="$GITHUB_SHA" bash scripts/package.sh bitstream
+          # Nothing a user must supply may ride along.
+          if find dist/pc98 -iname '*.rom' -o -iname '*.wav' -o -iname '*.hdm' | grep .; then
+            echo "::error::user-supplied data in the package"; exit 1
+          fi
+
+      - name: Upload the package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: MusiQ-DA.PC9801
+          if-no-files-found: error
+          path: dist/pc98

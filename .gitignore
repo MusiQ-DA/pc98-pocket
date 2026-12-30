@@ -1,0 +1,57 @@
+output_files/
+db/
+greybox_tmp/
+incremental_db/
+*.qws
+*.rpt
+*.sof
+*.summary
+.DS_Store
+scripts/local.env
+dist/
+fpga/games/
+fpga/hdd/
+fpga/SW/
+fpga/dist/
+# NEC copyrighted ROM images -- user-placed data slots, never tracked here
+bios.hex
+itf.hex
+bios.rom
+itf.rom
+font.rom
+*.hdm
+
+# picorv32 firmware build intermediates (firmware.vh itself is committed)
+firmware/*.o
+firmware/*.d
+firmware/firmware.elf
+firmware/firmware.bin
+__pycache__/
+*.pyc
+firmware/obj_dir/
+build/
+*.pdf
+
+# assets/ is local deploy staging for copyrighted blobs (rhythm.bin packed
+# from 2608_*.wav via scripts/rhythm_pack.py, per-voice WAVs in wavs/) --
+# same reason bios.rom/itf.rom stay out of git.
+assets/
+
+# np2run build output (compile from tools/np2run/np2run.c)
+tools/np2run/np2run
+sim/obj_*/
+# verilator --Mdir build trees (CI and local sims)
+obj_*/
+.m_meas/
+.simout/
+# test disks, their sources and third-party archives: local only
+/testdisk/
+# JTAG upload streams are disk images in another form
+*.stream.tcl
+# disassembly scratch and build logs
+/scratch/
+fpga/*.log
+/fuzz-*.ops
+
+# Development notes: kept locally, not published (AGENTS.md)
+/docs/

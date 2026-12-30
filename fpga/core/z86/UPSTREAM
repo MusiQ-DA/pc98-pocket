@@ -1,0 +1,10 @@
+fdc7c3906f197d91346a5acaa0b99eef5cc92478 Mon Jul 7 07:53:24 2025 +0800
+
+https://github.com/nand2mario/z86, Apache-2.0 (LICENSE.z86), at the commit above.
+
+Every file taken from it is modified here: rewritten for Quartus Lite (no
+`inside`, typed array localparams, split initialisers), the standalone PLL and
+the Avalon/I-O/DMA/debug ports removed, interrupt, prefetch and reset fixes for
+the PC-98, instruction pacing, and 80286 protected mode. The git history has
+the individual changes. z86_cache.sv, eu_cost.hex and this file are not
+upstream's.
