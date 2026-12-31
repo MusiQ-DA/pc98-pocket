@@ -498,7 +498,7 @@ module sdram_mp #(
                 // -- eight dots -- left of the text plane. SuperDepth shows
                 // it as the sprite wrap-around it parks under its right text
                 // mask leaking into the last playfield column (dot capture,
-                // jtag_dotcap.tcl: dots 600-607 carried byte 76; the seabed
+                // over JTAG: dots 600-607 carried byte 76; the seabed
                 // pattern read np21w's x+8 everywhere except x=120-127).
                 end else if (!cur_we) begin
                     state <= S_RD_GAP;

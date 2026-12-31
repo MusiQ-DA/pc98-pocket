@@ -99,7 +99,8 @@
 // CONT1_KEY carries status flags in its upper bits (the low 16 are the buttons): the last
 // docked-keyboard make in code[23:16] + ext[27] with a change toggle[28] for the key picker,
 // osd_open[25], dataslots_ready[26].
-#define CONT1_OSD_OPEN(raw)  ((raw) & (1u << 25))    // interact "Extra Options" requests the OSD
+#define CONT1_SETTINGS_RESET(raw) ((raw) & (1u << 25)) // the Pocket's "Reset all to Default" (bridge 0x54)
+#define CONT1_PC_RESET(raw) ((raw) & (1u << 24))       // interact "Reset PC" holds the guest (~14 ms)
 #define DATASLOTS_READY(raw) ((raw) & (1u << 26))    // APF finished the initial dataslot load
 #define CONT1_DOCK_CODE(raw) (((raw) >> 16) & 0xFFu) // last docked-keyboard make: Set-2 code
 #define CONT1_DOCK_EXT(raw)  (((raw) >> 27) & 1u)    // its E0 flag

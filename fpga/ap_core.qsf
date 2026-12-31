@@ -808,6 +808,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE core/pc98_mouse_src.sv
 # PC-98 bus mouse: the second 8255 at 0x7FD9-0x7FDF + 0xBFDB, IRQ13.
 set_global_assignment -name SYSTEMVERILOG_FILE core/pc98_busmouse.sv
 set_global_assignment -name SYSTEMVERILOG_FILE core/pocket_video.sv
+set_global_assignment -name SYSTEMVERILOG_FILE core/pc98_lcd_screen.sv
 
 # Audio back end: audio_mixer (lightweight crossfeed/attenuation + I2S; the
 # MiSTer IIR/DC-blocker chain was retired for fit headroom) and the codec PLL.
@@ -961,7 +962,10 @@ set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_
 # (bisect z86-fit-bisect: retirement alone crashes at 22 too, and the
 # trap-only netlist RAN at 21 -- 1854 LABs, 6 over).  Ring restored; 22
 # now dials the ~6 LABs the stub window itself needs.
-set_global_assignment -name SEED 35
+# 35 put one z86 path (cache rd_ready to execute xr_st) 0.052 ns short of
+# hold at the fast corner on d6c29552, a change that never touched it.
+# 36 hit the tdc_util crash on 54401ba3 (Mouse Speed), both attempts.
+set_global_assignment -name SEED 37
 # clk_pico is u_softcpu's fabric-generated clk_sys/6 pulse train (~7 MHz) and
 # it drives the whole PicoRV32 + OSD domain (~1.5k loads). Left on LAB
 # routing it accumulates enough skew for intra-domain hold violations -- the

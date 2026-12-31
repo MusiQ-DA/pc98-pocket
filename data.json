@@ -16,9 +16,22 @@
         "size_maximum": "0x18000"
       },
       {
-        "name": "PC-98 ITF",
+        "name": "Built-in ITF",
         "id": 2,
-        "required": true,
+        "required": false,
+        "parameters": "0x202",
+        "filename": "pc98_itf.rom",
+        "extensions": [
+          "rom",
+          "bin"
+        ],
+        "address": "0x10020000",
+        "size_maximum": "0x8000"
+      },
+      {
+        "name": "PC-98 ITF",
+        "id": 13,
+        "required": false,
         "parameters": "0x202",
         "filename": "itf.rom",
         "extensions": [

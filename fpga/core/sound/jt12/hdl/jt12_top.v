@@ -53,9 +53,9 @@ module jt12_top (
     output           IOA_oe,
     output           IOB_oe,
     // Separated output
-    output          [ 7:0] psg_A,
-    output          [ 7:0] psg_B,
-    output          [ 7:0] psg_C,
+    output          [ 9:0] psg_A,
+    output          [ 9:0] psg_B,
+    output          [ 9:0] psg_C,
     output  signed  [15:0] fm_snd_left,
     output  signed  [15:0] fm_snd_right,
     output  signed  [15:0] adpcmA_l,
@@ -63,7 +63,7 @@ module jt12_top (
     output  signed  [15:0] adpcmB_l,
     output  signed  [15:0] adpcmB_r,
     // combined output
-    output          [ 9:0] psg_snd,
+    output          [11:0] psg_snd,
     output  signed  [15:0] snd_right, // FM+PSG
     output  signed  [15:0] snd_left,  // FM+PSG
     output                 snd_sample,
@@ -508,15 +508,15 @@ endgenerate
 // late to catch a wrap that happened here.
 function signed [15:0] mix_sat;
     input signed [15:0] fm;
-    input        [ 9:0] psg;
+    input        [11:0] psg;
     input signed [15:0] pcm;
     reg   signed [17:0] t;
     begin
-        // SSG x20 (= x16 + x4): a full-volume SSG channel swings +-2550
-        // against a TL 0 FM slot's +-8191, i.e. FM:SSG = 3.2 -- np21w's
-        // defaults (vol_fm = vol_ssg = 64) give opngen +-10240 against
-        // psggen +-3072, 3.33. Upstream's x32 put SSG ~4.5 dB over that.
-        t = {{2{fm[15]}}, fm} + {4'b0, psg, 4'd0} + {6'b0, psg, 2'd0}
+        // SSG x4.125: a full-volume channel swings +-2110 against a TL 0 FM
+        // slot's +-8191. A 440 Hz square is then 8.8 dB under a 440 Hz sine,
+        // as measured on a PC-9821Xe10's -86 board (doublej472/MiSTer_PC9821); np21w's
+        // mixer defaults put it 1.7 dB higher.
+        t = {{2{fm[15]}}, fm} + {4'b0, psg, 2'd0} + {9'b0, psg[11:3]}
           + {{2{pcm[15]}}, pcm};
         mix_sat = (t[17:15] == 3'b000 || t[17:15] == 3'b111) ? t[15:0]
                 : {t[17], {15{~t[17]}}};
@@ -528,12 +528,9 @@ endfunction
 `ifndef NOSSG
 generate
     if( use_ssg==1 ) begin : gen_ssg
-        // pc98-pocket local: COMP 0, the uncompressed table -- 3 dB per
-        // volume step (lut[{vol,1}]: 255, 180, 127, ...), which is the
-        // YM2608 SSG and np21w's psggen (voltbl[i] = voltbl[i+1] / 1.41492).
-        // Upstream's COMP 1 squeezes the range to ~2 dB a step, so every
-        // SSG volume below 15 came out several dB (vol 9: +6 dB) too loud.
-        jt49 #(.COMP(3'b00), .CLKDIV(JT49_DIV), .YM2203_LUMPED(YM2203_LUMPED))
+        // pc98-pocket local: COMP 5, the YM2608's own volume law (jt49_exp.v).
+        // Upstream's COMP 1 squeezes the range to ~2 dB a step.
+        jt49 #(.COMP(3'd5), .CLKDIV(JT49_DIV), .YM2203_LUMPED(YM2203_LUMPED))
             u_psg( // note that input ports are not multiplexed
             .rst_n      ( ~rst      ),
             .clk        ( clk       ),    // signal on positive edge
@@ -557,16 +554,16 @@ generate
             // Unused:
             .sample     (           )
         );
-        assign snd_left  = mix_sat(fm_snd_left,  psg_snd[9:0], adpcm_snd_l);
-        assign snd_right = mix_sat(fm_snd_right, psg_snd[9:0], adpcm_snd_r);
+        assign snd_left  = mix_sat(fm_snd_left,  psg_snd, adpcm_snd_l);
+        assign snd_right = mix_sat(fm_snd_right, psg_snd, adpcm_snd_r);
     end else begin : gen_nossg
-        assign psg_snd  = 10'd0;
-        assign snd_left = mix_sat(fm_snd_left,  10'd0, adpcm_snd_l);
-        assign snd_right= mix_sat(fm_snd_right, 10'd0, adpcm_snd_r);
+        assign psg_snd  = 12'd0;
+        assign snd_left = mix_sat(fm_snd_left,  12'd0, adpcm_snd_l);
+        assign snd_right= mix_sat(fm_snd_right, 12'd0, adpcm_snd_r);
         assign psg_dout = 8'd0;
-        assign psg_A    = 8'd0;
-        assign psg_B    = 8'd0;
-        assign psg_C    = 8'd0;
+        assign psg_A    = 10'd0;
+        assign psg_B    = 10'd0;
+        assign psg_C    = 10'd0;
         assign IOA_oe   = 0;
         assign IOB_oe   = 0;
         assign IOA_out  = 0;
@@ -574,9 +571,9 @@ generate
     end
 endgenerate
 `else
-    assign psg_snd  = 10'd0;
-    assign snd_left = mix_sat(fm_snd_left,  10'd0, adpcm_snd_l);
-    assign snd_right= mix_sat(fm_snd_right, 10'd0, adpcm_snd_r);
+    assign psg_snd  = 12'd0;
+    assign snd_left = mix_sat(fm_snd_left,  12'd0, adpcm_snd_l);
+    assign snd_right= mix_sat(fm_snd_right, 12'd0, adpcm_snd_r);
     assign psg_dout = 8'd0;
 `endif
 

@@ -84,12 +84,9 @@ enum {
     // Ext Memory: the 80286's memory above 1 MB (z86_cache, up to 8 MB at
     // SDRAM 0x800000).
     SET_EXTMEM,
-    // Reserved: this index was the Drive Sound row's (appended in version 8).
-    // The row and the drive-noise service are gone; the slot stays so the
-    // packed blob and the per-disk table keep their layout, and every later
-    // index (the SET_IDX_* decode softcpu_subsystem composes from) keeps its
-    // position. A stored value outside the one-entry table is dropped on load.
-    SET_RSVD_12,
+    // Mouse Speed, in the slot the Drive Sound row left (version 8). Blobs
+    // written while it was reserved hold a 0, which is Normal.
+    SET_MOUSE_SPEED,
     // Machine -- appended above SET_COUNT, so a version-8 blob has no bytes
     // for these indices and they keep their compiled defaults on load. The
     // menu rows live in items_machine; the index order is the SET_IDX_*
@@ -121,8 +118,8 @@ static const char *const opt_dis_en[] = { "Disabled", "Enabled" };
 // Extended memory above 1 MB (HIMEM/XMS, HMA). z86_cache and core_top decode
 // the index; 1 stays 8 MB because saved settings hold it.
 static const char *const opt_extmem[] = { "None", "8 MB", "4 MB", "2 MB" };
-static const char *const opt_display[] = { "Full Color", "Green", "Amber", "B&W", "Red", "Blue",
-    "Fuchsia", "Purple" };
+// pc98_lcd_screen decodes the index; 0 leaves the picture in colour.
+static const char *const opt_display[] = { "Full Color", "Color LCD", "Mono LCD" };
 // 200-Line Mode is retired (the program's own port 68h setting decides
 // whether a 200-line picture is thinned): the option list stays
 // so the blob slot keeps decoding, but no row shows it.
@@ -132,8 +129,9 @@ static const char *const opt_mode200[] = { "Double", "Skip" };
 // purpose -- blob slot 6's resting value is 1 (see the enum), which has to
 // mean Off -- and the softcore register inverts the index into the bit.
 static const char *const opt_fdd_turbo[] = { "On", "Off" };
-// SET_RSVD_12's placeholder: one entry, never shown.
-static const char *const opt_reserved[] = { "-" };
+// pc98_mouse_src decodes the index. Normal first, because 0 is what older
+// saves hold; the row wraps, so Left of Normal is Slow.
+static const char *const opt_mouse_speed[] = { "Normal", "Fast", "Faster", "Slow" };
 
 // The machine-config rows drive the dipsw2 / A3FE* compose bytes in
 // softcpu_subsystem, where the option index IS the decoded value: Boot
@@ -170,9 +168,10 @@ typedef struct {
 // through the version tables below -- and the next save writes the
 // current version.
 static setting_t settings[SET_COUNT] = {
-    // The default is Turbo, the full chipset clock. Settings saved under the
-    // old 5/10/20 MHz labels keep their index.
-    SETTING_D(opt_cpu, 3),    // SET_CPU_SPEED
+    // The default is 10 MHz, the PC-9801UX's own clock: Turbo is faster than
+    // software timed by CPU loops expects. Settings saved under the old
+    // 5/10/20 MHz labels keep their index.
+    SETTING_D(opt_cpu, 1),    // SET_CPU_SPEED
     SETTING(opt_bios_wr),     // SET_BIOS_WR
     SETTING(opt_boost),       // SET_BOOST
     SETTING(opt_level4),      // SET_SPK_VOL
@@ -182,9 +181,9 @@ static setting_t settings[SET_COUNT] = {
     SETTING(opt_mode200),     // SET_MODE200 -- retired slot; port 68h decides
     SETTING_D(opt_dpad, DPAD_ARROWS), // SET_DPAD
     SETTING(opt_gamepad),     // SET_GAMEPAD (default Keyboard)
-    SETTING_D(opt_dis_en, 1), // SET_DISK_LED (default on)
-    SETTING_D(opt_extmem, 1), // SET_EXTMEM (default 8 MB)
-    SETTING(opt_reserved),    // SET_RSVD_12 -- the retired Drive Sound slot
+    SETTING(opt_dis_en),      // SET_DISK_LED (default off)
+    SETTING(opt_extmem),      // SET_EXTMEM (default None, as the machine shipped)
+    SETTING(opt_mouse_speed), // SET_MOUSE_SPEED
     // The v9-appended indices. Everything defaults to option 0 except Ext
     // ROM: the SCSI option ROM at D2000 is always fitted, so the window
     // ships Present.
@@ -200,7 +199,7 @@ static setting_t settings[SET_COUNT] = {
                                  // never cache; index 0 is On
 };
 
-// Compiled defaults, snapshotted at boot before the save is adopted, for Reset to Defaults.
+// Compiled defaults, snapshotted at boot before the save is adopted, for "Reset all to Default".
 static uint8_t settings_default[SET_COUNT];
 
 // Orchestrated reset state machine, advanced one tick at a time by
@@ -222,7 +221,7 @@ typedef struct {
 } item_t;
 
 enum { MENU_MAIN, MENU_SYSTEM, MENU_AV, MENU_HW, MENU_MACHINE, MENU_CONTROLS, MENU_COUNT };
-enum { ACT_DEFAULTS, ACT_RESET_PC };
+enum { ACT_RESET_PC };
 
 static const item_t items_main[] = {
     { "System", IT_SUBMENU, MENU_SYSTEM },
@@ -230,8 +229,6 @@ static const item_t items_main[] = {
     { "Hardware", IT_SUBMENU, MENU_HW },
     { "Machine", IT_SUBMENU, MENU_MACHINE },
     { "Controls", IT_SUBMENU, MENU_CONTROLS },
-    { "", IT_SPACER, 0 },
-    { "Reset to Defaults", IT_ACTION, ACT_DEFAULTS },
     { "", IT_SPACER, 0 },
     { "Reset PC", IT_ACTION, ACT_RESET_PC },
 };
@@ -252,7 +249,8 @@ static const item_t items_av[] = {
     { "Stereo Mix", IT_OPTION, SET_STEREO },
     // "200-Line Mode" went with the presentation choice: the program's own
     // port 68h setting decides whether a doubled mode is thinned, so there is
-    // nothing left to pick. The setting keeps its blob slot, same as "Display".
+    // nothing left to pick. The setting keeps its blob slot.
+    { "Screen Color", IT_OPTION, SET_DISPLAY },
 };
 
 // The four joystick rows are gone with the game port: Peripherals answers
@@ -276,6 +274,7 @@ static const item_t items_hw[] = {
     { "", IT_SPACER, 0 },
     { "Ext Memory", IT_OPTION, SET_EXTMEM },
     { "", IT_SPACER, 0 },
+    { "Mouse Speed", IT_OPTION, SET_MOUSE_SPEED }, // here: Controls is a full panel
     { "Disk LED", IT_OPTION, SET_DISK_LED },
 };
 
@@ -405,8 +404,8 @@ typedef struct {
 #define BIND_KEY_SLOT 0xFFu // the roller's "pick a key" marker -- never a stored code
 
 // Left/Right on a binding row rolls this list: Unmapped, the OSD function, then the keys a PC-98
-// game is likeliest to want on a button -- action keys, modifiers, the cursor keys and the function
-// row -- and last a slot that opens the virtual keyboard as a picker instead of storing a code.
+// game is likeliest to want on a button -- action keys, modifiers, answers and weapon numbers, the
+// cursor keys, the PC-98's own keys and the function row -- and last a slot that opens the virtual keyboard as a picker instead of storing a code.
 //
 // The names are the PC-98 keys the codes ARRIVE AS (pc98_kbd_ps2's tables), not host-key names:
 // this board has no Alt and no right Ctrl -- a docked keyboard's left Alt is NFER, its right Alt
@@ -421,20 +420,35 @@ static const keybind_opt_t keybind_cycle[] = {
     { 0, 0x1A, "Z" },
     { 0, 0x22, "X" },
     { 0, 0x21, "C" },
-    { 0, 0x12, "L Shift" },
-    { 0, 0x59, "R Shift" },
+    { 0, 0x2A, "V" },
+    { 0, 0x1C, "A" },
+    { 0, 0x1B, "S" },
+    { 0, 0x23, "D" },
+    { 0, 0x12, "Shift" },              // either shift reaches the guest as the same key
     { 0, 0x14, "Ctrl" },
     { 1, 0x14, "GRPH" },               // docked right Ctrl  -> PC-98 GRPH
-    { 0, 0x11, "NFER" },               // docked left Alt    -> PC-98 NFER
     { 1, 0x11, "XFER" },               // docked right Alt   -> PC-98 XFER
-    { 0, 0x08, "STOP" },               // vkb_layout's synthetic code: makes and breaks cleanly,
-                                       // unlike a docked Pause's make-only 0xE1 sequence
+    { 0, 0x11, "NFER" },               // docked left Alt    -> PC-98 NFER
     { 0, 0x0D, "Tab" },
     { 0, 0x66, "Backspace" },
+    { 0, 0x35, "Y" },
+    { 0, 0x31, "N" },
+    { 0, 0x16, "1" },
+    { 0, 0x1E, "2" },
+    { 0, 0x26, "3" },
     { 1, 0x75, "Up" },
     { 1, 0x72, "Down" },
     { 1, 0x6B, "Left" },
     { 1, 0x74, "Right" },
+    { 0, 0x73, "Keypad 5" },
+    { 0, 0x70, "Keypad 0" },
+    { 0, 0x18, "HELP" },               // this and the next six: vkb_layout's synthetic codes
+    { 0, 0x19, "ROLL UP" },
+    { 0, 0x1F, "ROLL DOWN" },
+    { 0, 0x27, "HOME CLR" },
+    { 0, 0x20, "INS" },
+    { 0, 0x28, "DEL" },
+    { 0, 0x08, "STOP" },               // makes and breaks cleanly, unlike a docked Pause's 0xE1 sequence
     { 0, 0x05, "F1" },
     { 0, 0x06, "F2" },
     { 0, 0x04, "F3" },
@@ -680,17 +694,44 @@ void settings_reopen(void)
 // these always keep the compiled default.
 static int setting_retired(uint32_t i)
 {
-    return i == SET_BIOS_WR || i == SET_DISPLAY;
+    return i == SET_BIOS_WR;
 }
 
 // Drive one setting into the machine: SET_DPAD expands to the D-pad key_cfg slots, every other
 // setting drives its osd_settings register.
-static void settings_push(uint32_t i)
+static void settings_drive(uint32_t i)
 {
     if (i == SET_DPAD) {
         dpad_apply(settings[i].value);
     } else {
         *SETTINGS_REG = (i << 8) | settings[i].value;
+    }
+}
+
+// Settings that make up the machine itself. A change is shown and saved at once
+// but reaches the hardware at the next Reset PC, so neither the menu nor a disk's
+// own profile alters the machine under a running program. Sound, the lamp and
+// the controls are for the player and act at once.
+static int setting_at_reset(uint32_t i)
+{
+    return i == SET_CPU_SPEED || i == SET_CPU_CACHE || i == SET_FDD_TURBO || i == SET_EXTMEM
+        || (i >= SET_TXT_LINES && i <= SET_EXTROM);
+}
+
+static void settings_push(uint32_t i)
+{
+    if (!setting_at_reset(i)) {
+        settings_drive(i);
+    }
+}
+
+// The guest is in reset: hand it the machine the settings now describe.
+void settings_apply_at_reset(void)
+{
+    for (uint32_t i = 0; i < SET_COUNT; i++) {
+        if (setting_at_reset(i)) {
+            settings_drive(i);
+        }
     }
 }
 
@@ -706,12 +747,17 @@ static void apply_defaults(void)
 }
 
 // Restore every setting and button binding to its compiled default, apply it live, and flag the
-// save dirty.
-static void settings_reset_defaults(void)
+// save dirty -- the mounted disk's profile and the global one, or the old
+// values would be back as soon as that disk is out. `shown`: the settings panel is up and needs its rows redrawn.
+static uint8_t reset_global;
+void settings_reset_defaults(int shown)
 {
     apply_defaults();
+    reset_global = 1;
     dirty = 1;
-    settings_draw();
+    if (shown) {
+        settings_draw();
+    }
 }
 
 int settings_input(uint16_t pressed)
@@ -823,11 +869,10 @@ int settings_input(uint16_t pressed)
                 // GDC keeps scanning the old VRAM and the dead screen would stay up until
                 // the BIOS repaints over it -- the blank (SOFT_GUEST_HOLD bit1) hides that.
                 *SOFT_GUEST_HOLD = 3;
+                settings_apply_at_reset();
                 reset_phase = 1;
                 reset_ticks = 0;
                 return 1; // close the panel so the re-POST shows on a clean screen
-            } else if (it->arg == ACT_DEFAULTS) {
-                settings_reset_defaults();
             }
         }
     }
@@ -879,7 +924,7 @@ void settings_reset_tick(void)
 // and mounting applies it; with no disk mounted, saves and the live set are global.
 //
 // VERSION 8 APPENDS ONE SETTING (index 12, drive sound -- since retired to
-// the reserved SET_RSVD_12, its slot kept), and a thirteenth
+// SET_MOUSE_SPEED, its slot kept), and a thirteenth
 // value crosses a word boundary: the block grows to six words, the global
 // blob to eight, and the table shifts up a word -- word 136, eight-word
 // entries, fourteen of which fit (136 + 1 + 14*8 = 249; version 7's table
@@ -1268,6 +1313,7 @@ void settings_load(void)
     for (uint32_t i = 0; i < SET_COUNT; i++) {
         settings_push(i);
     }
+    settings_apply_at_reset(); // start-up: the guest is still held
     // The table magic sits right after the blob; its presence decides whether
     // the per-disk entries mean anything at all.
     *FDD_BRAM_ADDR = TABLE_WORD;
@@ -1312,9 +1358,12 @@ static void settings_flush(void)
             *FDD_BRAM_WDATA = 0;
         }
     }
-    if (!disk_hash) {
+    if (!disk_hash || reset_global) {
+        reset_global = 0;
         global_write();
-        return;
+        if (!disk_hash) {
+            return;
+        }
     }
     int e = disk_slot;
     if (e < 0 || e >= ENTRY_COUNT) {

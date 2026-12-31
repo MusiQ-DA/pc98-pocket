@@ -36,7 +36,10 @@ reg	[ 5:0]	am_inverted;
 reg [ 9:0]	eg_pream;
 
 always @(*) begin
-	am_inverted = lfo_mod[6] ? ~lfo_mod[5:0] : lfo_mod[5:0];
+	// pc98-pocket local, after doublej472/MiSTer_PC9821: counter 0, where the LFO sits while
+	// it is off, is the FULL attenuation (measured on a PC-9821Xe10, and ymfm
+	// ymfm_opn.cpp clock_noise_and_lfo). Upstream had the two halves swapped.
+	am_inverted = lfo_mod[6] ? lfo_mod[5:0] : ~lfo_mod[5:0];
 end
 
 always @(*) begin

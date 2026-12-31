@@ -9,7 +9,7 @@
             "description": "NEC PC-9801 (VX/UX class). 286, 640x400, 16 colours, OPNA.",
             "author": "MusiQ-DA",
             "url": "https://github.com/MusiQ-DA/pc98-pocket",
-            "version": "0.1.0",
+            "version": "1.0.0",
             "date_release": "2026-12-30"
         },
         "framework": {

@@ -42,7 +42,10 @@ module tb_softcpu_hdd;
     reg  [383:0] draw_snap = 384'd0;
 
     reg  [15:0] pad        = 16'd0;  // cont1 buttons (BTN_* in softcpu_regs.h)
-    reg         osd_open   = 1'b0;   // interact "Extra Options"
+    reg         osd_open   = 1'b0;   // bridge 0x54: settings to default
+    wire  [1:0] mouse_speed;
+    wire  [2:0] palette;
+    reg         pc_reset   = 1'b0;   // interact "Reset PC"
     reg  [31:0] hdd_bytes  = 32'd0;
     reg         hdd_rebind = 1'b0;
 
@@ -182,6 +185,7 @@ module tb_softcpu_hdd;
         .dock_key_ext (1'b0),
         .dock_key_stb (1'b0),
         .osd_open_req (osd_open),
+        .pc_reset_req (pc_reset),
         .raster_w     (10'd640),
         .raster_h     (10'd400),
         .dataslots_ready (1'b1),
@@ -208,9 +212,9 @@ module tb_softcpu_hdd;
         .osd_fdd_turbo (),
         .osd_dipsw2 (), .osd_a3fea (), .osd_a3fee (), .osd_a3ff2 (),
         .vkb_key (), .vkb_stb (),
-        .osd_palette  (), .osd_cpu_speed (), .osd_bios_wr (),
+        .osd_palette  (palette), .osd_cpu_speed (), .osd_bios_wr (),
         .osd_boost    (), .osd_spk_vol   (), .osd_stereo (),
-        .osd_gamepad  (),
+        .osd_gamepad  (), .osd_mouse_speed (mouse_speed),
         .key_cfg_idx (4'd0), .key_cfg_q (), .key_cfg_diag ()
     );
 
@@ -262,7 +266,8 @@ module tb_softcpu_hdd;
         pad <= 16'd0;
         repeat (HOLD) @(posedge clk_sys);
     endtask
-    localparam [15:0] BTN_DOWN = 16'h0002, BTN_A = 16'h0010, BTN_B = 16'h0020;
+    localparam [15:0] BTN_UP = 16'h0001, BTN_DOWN = 16'h0002, BTN_A = 16'h0010, BTN_B = 16'h0020,
+                      BTN_RIGHT = 16'h0008, BTN_LEFT = 16'h0004, BTN_SELECT = 16'h4000;
 
     integer reads0, falls0;
 
@@ -300,13 +305,11 @@ module tb_softcpu_hdd;
         check(hdd_reads > reads0, "C: re-bind -> new image probed");
         check(scsi_media == 1, "C: re-bind -> remounted");
 
-        // E: eject through the OSD. Extra Options opens Settings at row 0;
+        // E: eject through the OSD. SELECT opens Settings at row 0;
         // Hardware is main row 2, Hard Disk is Hardware row 2.
         repeat (200000) @(posedge clk_sys);
         falls0 = falls;
-        osd_open <= 1'b1;
-        repeat (HOLD) @(posedge clk_sys);
-        osd_open <= 1'b0;
+        press(BTN_SELECT);
         press(BTN_DOWN);
         press(BTN_DOWN);
         press(BTN_A);       // into Hardware
@@ -349,6 +352,67 @@ module tb_softcpu_hdd;
         $display("%0t D: slot-5 reads=%0d media=%0d", $time, hdd_reads, scsi_media);
         check(scsi_media == 0, "D: empty re-bind -> unmounted");
         check(hdd_reads == reads0, "D: empty re-bind -> no further reads");
+
+        // G: the machine settings wait for Reset PC; the lamp does not.
+        check(dut.osd_cpu_speed == 2'd1 && dut.osd_extmem == 2'd0 && !dut.osd_disk_led,
+              "G: defaults are 10 MHz, no extended memory, no lamp");
+        press(BTN_SELECT);
+        press(BTN_A);       // into System, on CPU Speed
+        press(BTN_RIGHT);   // 12 MHz
+        check(dut.osd_cpu_speed == 2'd1, "G: a new CPU speed waits");
+        press(BTN_B);
+        press(BTN_B);
+        pc_reset <= 1'b1;
+        repeat (HOLD) @(posedge clk_sys);
+        pc_reset <= 1'b0;
+        check(dut.osd_cpu_speed == 2'd2, "G: Reset PC brings it in");
+
+        // H: "Reset all to Default". Deaf in the first three seconds.
+        dut.osd_settings[10] = 8'd1;    // as if the row had been switched on
+        osd_open <= 1'b1;
+        repeat (HOLD) @(posedge clk_sys);
+        osd_open <= 1'b0;
+        repeat (HOLD) @(posedge clk_sys);
+        check(dut.osd_disk_led, "H: a write at start-up is ignored");
+        force dut.pico.count_cycle = 64'd30_000_000;
+        repeat (100) @(posedge clk_sys);
+        release dut.pico.count_cycle;
+        repeat (HOLD) @(posedge clk_sys);
+        osd_open <= 1'b1;
+        repeat (HOLD) @(posedge clk_sys);
+        osd_open <= 1'b0;
+        check(!dut.osd_disk_led, "H: later it resets the lamp at once");
+        check(dut.osd_cpu_speed == 2'd2, "H: and leaves the CPU speed for Reset PC");
+        repeat (HOLD) @(posedge clk_sys);
+        pc_reset <= 1'b1;
+        repeat (HOLD) @(posedge clk_sys);
+        pc_reset <= 1'b0;
+        check(dut.osd_cpu_speed == 2'd1, "H: which brings back 10 MHz");
+
+        // I: Mouse Speed, Hardware's sixth row, acts at once; Left of Normal is Slow.
+        press(BTN_SELECT);
+        press(BTN_DOWN);
+        press(BTN_DOWN);
+        press(BTN_A);
+        repeat (5) press(BTN_DOWN);
+        check(mouse_speed == 2'd0, "I: the mouse starts at Normal");
+        press(BTN_RIGHT);
+        check(mouse_speed == 2'd1, "I: Right makes it Fast");
+        press(BTN_LEFT);
+        press(BTN_LEFT);
+        check(mouse_speed == 2'd3, "I: Left of Normal is Slow");
+
+        // J: Screen Color, the last row of Audio & Video, acts at once.
+        press(BTN_B);
+        press(BTN_UP);
+        press(BTN_A);
+        press(BTN_UP);
+        check(palette == 3'd0, "J: the picture starts in colour");
+        press(BTN_RIGHT);
+        check(palette == 3'd1, "J: Right makes it the colour LCD");
+        press(BTN_LEFT);
+        press(BTN_LEFT);
+        check(palette == 3'd2, "J: Left of Full Color is the monochrome LCD");
 
         $display("DONE: %0d errors", errors);
         if (errors != 0)

@@ -20,7 +20,8 @@ import zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghlib
 
-R = '/repos/MusiQ-DA/pc98-pocket'
+# CI_REPO: take the run from another repository, such as a development copy.
+R = '/repos/' + os.environ.get('CI_REPO', 'MusiQ-DA/pc98-pocket')
 POLL, MAX_WAIT = 45, 5400
 
 

@@ -25,6 +25,12 @@ int settings_reset_active(void); // the reset walk still needs ticks
 // startup, before the OSD can run. settings_service() writes any later change back into the save
 // window; call it from the main loop.
 void settings_load(void);
+
+// Every setting and button back to its default, live and saved.
+void settings_reset_defaults(int shown);
+
+// Call while the guest is held in reset: the machine settings take effect.
+void settings_apply_at_reset(void);
 void settings_service(void);
 
 // Flag the save dirty so settings_service() flushes it. For changes made outside this module (a

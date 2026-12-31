@@ -13,6 +13,8 @@
 # benches); CI runs the same commands natively (build.yml).
 #   scripts/sim_ems.sh
 set -euo pipefail
+# The model refuses to start on fewer cores than threads: a small CI runner has two.
+T=$(nproc 2>/dev/null || sysctl -n hw.ncpu); [ "$T" -le 4 ] || T=4
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if [ -z "${IN_DOCKER:-}" ]; then
@@ -34,7 +36,7 @@ fi
 S=fpga/core; K=$S/chipset/HDL; Z8=$S/z86
 M=${EMS_MDIR:-/tmp/obj_ems}
 verilator --binary --timing -Wno-fatal --top-module tb_mem_perf \
-  --threads 4 -MAKEFLAGS OPT_FAST=-O2 +define+TB_PM286 \
+  --threads "$T" -MAKEFLAGS OPT_FAST=-O2 +define+TB_PM286 \
   -Isim -I$S -I$S/common -I$Z8 -I$K -I$K/i8288/HDL \
   sim/tb_mem_perf.sv \
   $K/RAM.sv $K/Ready.sv $K/ce_generator.sv $K/i8288/HDL/i8288.sv \

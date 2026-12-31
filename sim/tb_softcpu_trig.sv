@@ -92,6 +92,7 @@ module tb_softcpu_trig;
         .dock_key_ext (1'b0),
         .dock_key_stb (1'b0),
         .osd_open_req (1'b0),
+        .pc_reset_req (1'b0),
         .raster_w     (10'd640),
         .raster_h     (10'd400),
         .dataslots_ready (1'b1),
@@ -120,7 +121,7 @@ module tb_softcpu_trig;
         .vkb_key (), .vkb_stb (),
         .osd_palette  (), .osd_cpu_speed (), .osd_bios_wr (),
         .osd_boost    (), .osd_spk_vol   (), .osd_stereo (),
-        .osd_gamepad  (),
+        .osd_gamepad  (), .osd_mouse_speed (),
         .key_cfg_idx (4'd0), .key_cfg_q (), .key_cfg_diag ()
     );
 

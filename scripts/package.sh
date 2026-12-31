@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # package.sh <artifact_dir>
 #
-# Packages a MACHINE_PC98 bitstream as its own core, MusiQ-DA.PC9801, with the two
+# Packages a MACHINE_PC98 bitstream as its own core, MusiQ-DA.PC9801, with the
 # ROM slots the PC-98 machine layer needs:
 #
 #   id 1  bios.rom  96 KB  bridge 0x10000000  -> guest E8000-FFFFF
-#   id 2  itf.rom   32 KB  bridge 0x10020000  -> guest F8000-FFFFF (shadow bank)
-#   id 3  font.rom 282 KB  bridge 0x10100000  -> the 8x16 ANK set at file offset
+#   id 2  pc98_itf.rom  32 KB  bridge 0x10020000 -> guest F8000-FFFFF (shadow
+#                                                bank): the core's own ITF
+#   id 13 itf.rom   32 KB  same address: NEC's, OPTIONAL, replaces the above
+#   id 11 font.rom 282 KB  bridge 0x10100000  -> the 8x16 ANK set at file offset
 #                                                0x0800-0x17FF goes to BRAM;
 #                                                the kanji is not read yet
 #   id 4  firmware.bin 24 KB bridge 0x10040000 -> overwrites the softcore's ROM.
@@ -55,8 +57,9 @@ open(sys.argv[1], 'wb').write(
     (json.dumps(out, indent=2) + "\n").encode().replace(b"\n", b"\r\n"))
 PY
 
-python3 - "$DIR/Cores/MusiQ-DA.PC9801" <<'PY'
-import json, os, sys
+VERSION=$(bash scripts/version.sh "${SOURCE_COMMIT:-$(git rev-parse HEAD)}")
+VERSION="$VERSION" python3 - "$DIR/Cores/MusiQ-DA.PC9801" <<'PY'
+import datetime, json, os, sys
 d = sys.argv[1]
 
 def rw(name, fn):
@@ -74,6 +77,8 @@ def core(j):
     # while leaving this at PC98 got "Load in core general error" until it was
     # fixed.
     m['shortname'] = 'PC9801'
+    m['version'] = os.environ['VERSION']    # scripts/version.sh
+    m['date_release'] = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     # The Pocket looks for a core's assets under Assets/<platform_id>/<core>/,
     # so this has to match the directory the ROMs go in. Pointing it at any
     # platform but 'pc98' while writing to Assets/pc98/ puts the ROMs somewhere
@@ -119,7 +124,7 @@ def data(j):
     #    framework refuses the file outright when it does not.
     slots = j['data']['data_slots']
     by_id = {s['id']: s for s in slots}
-    want = {1, 2, 3, 4, 5, 7, 11, 12, 14, 15, 16, 17, 18, 19}
+    want = {1, 2, 3, 4, 5, 7, 11, 12, 13, 14, 15, 16, 17, 18, 19}
     missing = sorted(want - by_id.keys())
     assert not missing, f"data_slots is missing ids {missing}"
 
@@ -144,11 +149,19 @@ def data(j):
             f"slot {sid}: deferload slots bind, streamed slots need an " \
             "address -- exactly one of the two"
 
+    # Both ITFs load at the same address, the free one first, so the user's
+    # itf.rom replaces it when there is one -- by list order and by id order.
+    order = [s['id'] for s in slots]
+    assert order.index(2) < order.index(13) \
+        and by_id[2]['address'] == by_id[13]['address'], \
+        "the free ITF (2) must load before the user's (13)"
+
     # Files this repo ships must fit their declared cap, checked against the
     # real file rather than a remembered number. Optional assets are checked
     # only when present -- the 2608 WAVs live on the card, not in the repo.
     shipped = {
         'firmware.bin': 'firmware/firmware.bin',
+        'pc98_itf.rom': 'fpga/pc98_itf.rom',
     }
     for v in ('bd', 'sd', 'top', 'hh', 'tom', 'rim'):
         shipped[f'2608_{v}.wav'] = f'assets/wavs/2608_{v}.wav'
@@ -176,18 +189,21 @@ def video(j):
     # draws circles on that assumption, the 98NOTE LCDs are 640x400 native, and
     # the 24kHz CRTs letterboxed the raster to 16:10 -- the 4:3 fill people
     # remember was monitors stretching to fill, not the design.
+    # display_modes offers the CRT Trinitron alone: the LCD looks are the core's
+    # own Screen Color, which works at Fit; the Pocket's scale by whole numbers.
     j['video']['scaler_modes'] = [
         {"width": 640, "height": 400, "aspect_w": 8, "aspect_h": 5,
          "rotation": 0, "mirror": 0},
     ]
 
 def interact(j):
-    # What the Pocket's Core Settings menu shows for this core. Both addresses
-    # are decoded in core_top's bridge block: 0x50 resets the guest, 0x6C is
-    # the floppy write-protect pair wired to floppy.v.
+    # What the Pocket's Core Settings menu shows for this core. The addresses
+    # are decoded in core_top's bridge block: 0x50 resets the guest, 0x54 has
+    # the firmware put every setting back to its default, 0x6C is the floppy
+    # write-protect pair wired to floppy.v.
     #
-    # THERE IS NO "Settings (OSD)" ACTION ON PURPOSE. One existed (0x54, still
-    # decoded in the RTL) until it turned out to be a trap: selecting it opens
+    # THERE IS NO "Settings (OSD)" ACTION ON PURPOSE. One existed (at 0x54)
+    # until it turned out to be a trap: selecting it opens
     # the core's OSD, but the Pocket's own menu -- which is the framework's UI,
     # and no bridge command can close it -- sits on top, so the choice was
     # "press B once" versus "press SELECT and never open this menu at all".
@@ -206,29 +222,21 @@ def interact(j):
         {"name": "Reset PC", "id": 1, "type": "action",
          "enabled": True, "writeonly": True,
          "address": "0x50", "value": 1},
+        # The carrier for the Pocket's own "Reset all to Default": that writes
+        # every list entry's default, and this one's address is 0x54. Seen to
+        # work on hardware.
+        {"name": "Saved Settings", "id": 5, "type": "list",
+         "enabled": True, "writeonly": True,
+         "address": "0x54", "defaultval": 0,
+         "options": [{"value": 0, "name": "Keep"}]},
     ]
 
 def input_map(j):
-    # The framework's Controls menu: which PHYSICAL button feeds each of the
-    # core's logical pad inputs. The pad-to-PC-98-key half is the OSD's
-    # Controls menu (key_bind.c); the names here are that menu's DEFAULTS, so
-    # a user sees what each button does out of the box. X, Y and R were absent
-    # from the inherited list, so those three could not be remapped at all.
-    j['input']['controllers'] = [
-        {"type": "default", "mappings": [
-            # The names mirror the firmware's binding roller (keybind_cycle in
-            # settings_ui.c): PC-98 destination names, not host-key names --
-            # docked L-Alt arrives as NFER, so B says NFER, not Alt.
-            {"id": 0, "name": "A: Return", "key": "pad_btn_a"},
-            {"id": 1, "name": "B: NFER",   "key": "pad_btn_b"},
-            {"id": 2, "name": "X: Space",  "key": "pad_btn_x"},
-            {"id": 3, "name": "Y: Ctrl",   "key": "pad_btn_y"},
-            {"id": 4, "name": "L: Virtual Keyboard", "key": "pad_trig_l"},
-            {"id": 5, "name": "R: unmapped",         "key": "pad_trig_r"},
-            {"id": 6, "name": "Start: unmapped",     "key": "pad_btn_start"},
-            {"id": 7, "name": "Select: Settings",    "key": "pad_btn_select"},
-        ]},
-    ]
+    # No entries: the pad is bound to PC-98 keys in one place, the core's own
+    # Settings > Controls. The Pocket's Controls menu would remap the buttons a
+    # second time underneath it, under names that could not follow. All eight
+    # buttons still reach the core, seen on hardware.
+    j['input']['controllers'] = [{"type": "default", "mappings": []}]
 
 rw('core.json', core)
 rw('data.json', data)
@@ -246,12 +254,19 @@ open(dst, 'wb').write(d.translate(t))
 print("  %s: bit-reversed %d bytes" % (dst, len(d)))
 PY
 
+# The author icon in the core list and the platform's picture (scripts/pocket_art.py).
+mkdir -p "$DIR/Platforms/_images"
+cp art/icon.bin "$DIR/Cores/MusiQ-DA.PC9801/icon.bin"
+cp art/pc98.bin "$DIR/Platforms/_images/pc98.bin"
+
 # The Firmware slot overrides the copy inside the bitstream, so the package
 # brings its own: one left on the card by an earlier version would win otherwise.
 cp firmware/firmware.bin "$DIR/Assets/pc98/MusiQ-DA.PC9801/"
+cp fpga/pc98_itf.rom "$DIR/Assets/pc98/MusiQ-DA.PC9801/"
 
 cat > "$DIR/Assets/pc98/MusiQ-DA.PC9801/README.txt" <<'TXT'
-Put bios.rom, itf.rom and font.rom (from a PC-9801UX) in this folder.
+Put bios.rom and font.rom (from a PC-9801UX) in this folder, and itf.rom
+if you have it: without it the core's own pc98_itf.rom is used.
 They are NEC's and are not part of this package. Details:
 https://github.com/MusiQ-DA/pc98-pocket#required-roms
 TXT
@@ -280,5 +295,5 @@ done
 printf 'Source code for this build:\n  https://github.com/MusiQ-DA/pc98-pocket\n  commit %s\n' \
     "${SOURCE_COMMIT:-$(git rev-parse HEAD)}" > "$L/SOURCE.txt"
 
-echo "packaged MusiQ-DA.PC9801"
-echo "  put bios.rom, itf.rom and font.rom in $DIR/Assets/pc98/MusiQ-DA.PC9801/"
+echo "packaged MusiQ-DA.PC9801 $VERSION"
+echo "  put bios.rom and font.rom (and itf.rom, if you have it) in $DIR/Assets/pc98/MusiQ-DA.PC9801/"

@@ -43,7 +43,7 @@ proc wr {addr data} {
     irscan fpga.tap 0x0c
     drscan fpga.tap 40 [expr {(($addr << 32) | $data) & 0xFFFFFFFFFF}] -endstate idle
 }
-# byte N of guest RAM (jtag_memrd.tcl's absolute mode)
+# byte N of guest RAM (absolute mode)
 proc rdabs {off} {
     wr 0x90 [expr {($off & 0x1FFFFF) | 0x200000}]
     for {set i 0} {$i < 2000} {incr i} {

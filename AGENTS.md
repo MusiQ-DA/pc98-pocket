@@ -51,8 +51,8 @@ rationale a reader needs in the comment itself.
 
 `testdisk/` (test-disk sources, build scripts, third-party archives) is
 gitignored, like `docs/`. CI does not need it. The scripts that do
-(`sim_scsi_boot.sh`, `sim_dhry.sh`, `jtag_bench.sh`, `jtag_scsiboot.sh`,
-`sd_stage2_check.sh`) run only where it is present.
+(`sim_scsi_boot.sh`, `sim_dhry.sh`, `jtag_bench.sh`, `jtag_scsiboot.sh`)
+run only where it is present.
 
 ### Never commit
 

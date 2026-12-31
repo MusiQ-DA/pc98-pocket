@@ -25,7 +25,11 @@ changed is in `fpga/core/z86/UPSTREAM`.
 **JT12/JT49** — <https://github.com/jotego/jt12>, GPL-3.0
 (`fpga/core/sound/jt12/LICENSE`), (c) Jose Tejada. The YM2608 (OPNA)
 implementation. Modified here since 2026-10: `jt10_acc.v`, `jt12_acc.v` and
-`jt12_top.v` (output resolution, wrap and mixing).
+`jt12_top.v` (output resolution, wrap and mixing); `jt12_lfo.v`, `jt12_eg.v`,
+`jt12_eg_final.v`, `jt12_mmr.v`, `jt12_top.v`, `jt49.v` and `jt49_exp.v` (LFO
+rates, tremolo, SSG-EG release, channel 3 latch, SSG volumes and level), after
+<https://github.com/doublej472/MiSTer_PC9821> (GPL-3.0-or-later for these
+files), which measured them on a real PC-9821Xe10.
 
 **kitune-san's chipset cores** — MIT
 (`fpga/core/chipset/**/LICENSE` files): 8253 PIT, 8259 PIC, 8288 bus
@@ -59,6 +63,7 @@ Copyright (c) 1999-2025, NP2 developer team
 
 - `firmware/gdc_service.c`, `firmware/gdc_rt.h` -- `io/gdc_sub.c`, `io/gdc_pset.c`
 - `fpga/core/pc98_upd4990.sv` -- `io/upd4990.c`
+- `fpga/pc98_itf.asm` -- the power-on register values (`bios/bios.c`, `io/gdc.c`, `io/crtc.c`)
 - `fpga/xrom.asm` -- the 1.44 MB format parameter table (`bios/fdfmt.h`)
 - `sim/host/gdc_draw_host.cpp` (test bench only) -- `io/gdc_sub.c`, `io/gdc_pset.c`
 

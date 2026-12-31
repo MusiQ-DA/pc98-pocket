@@ -38,6 +38,21 @@
                 "writeonly": true,
                 "address": "0x50",
                 "value": 1
+            },
+            {
+                "name": "Saved Settings",
+                "id": 5,
+                "type": "list",
+                "enabled": true,
+                "writeonly": true,
+                "address": "0x54",
+                "defaultval": 0,
+                "options": [
+                    {
+                        "value": 0,
+                        "name": "Keep"
+                    }
+                ]
             }
         ]
     }

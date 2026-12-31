@@ -12,7 +12,7 @@ enum { BIND_A, BIND_B, BIND_X, BIND_Y, BIND_R1, BIND_SELECT, BIND_START, BIND_CO
 // Called once at boot, before the guest is released.
 void key_bind_init(void);
 
-// Restore every binding to its compiled default and push it live (Reset to Defaults).
+// Restore every binding to its compiled default and push it live (the Pocket's "Reset all to Default").
 void key_bind_reset(void);
 
 // Rebind a button and push the change to the softcore live. code is the encoding byte (0 unmapped,

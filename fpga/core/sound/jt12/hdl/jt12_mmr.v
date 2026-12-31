@@ -174,7 +174,9 @@ reg csm, effect;
 
 reg [ 2:0] block_ch3op2,  block_ch3op3,  block_ch3op1;
 reg [10:0] fnum_ch3op2, fnum_ch3op3, fnum_ch3op1;
-reg [ 5:0] latch_fnum;
+// pc98-pocket local, after doublej472/MiSTer_PC9821: 0xAC-0xAE have their own latch, apart
+// from 0xA4-0xA6 (np21w sound/opngenc.c keeps them apart too).
+reg [ 5:0] latch_fnum, latch_fnum3;
 
 
 reg [2:0] up_ch;
@@ -261,7 +263,7 @@ always @(posedge clk) begin : memory_mapped_registers
         { block_ch3op1, fnum_ch3op1 } <= {3'd0, 11'd0 };
         { block_ch3op3, fnum_ch3op3 } <= {3'd0, 11'd0 };
         { block_ch3op2, fnum_ch3op2 } <= {3'd0, 11'd0 };
-        latch_fnum <= 0;
+        latch_fnum <= 0; latch_fnum3 <= 0;
         op_din     <= 0;
         part       <= 0;
     end else begin
@@ -319,12 +321,11 @@ always @(posedge clk) begin : memory_mapped_registers
 
                 // CH3 special registers
                 casez( selected_register)
-                    8'hA9: { block_ch3op1, fnum_ch3op1 } <= { latch_fnum, din };
-                    8'hA8: { block_ch3op3, fnum_ch3op3 } <= { latch_fnum, din };
-                    8'hAA: { block_ch3op2, fnum_ch3op2 } <= { latch_fnum, din };
-                    // According to http://www.mjsstuf.x10host.com/pages/vgmPlay/vgmPlay.htm
-                    // There is a single fnum latch for all channels
-                    8'hA4, 8'hA5, 8'hA6, 8'hAD, 8'hAC, 8'hAE: latch_fnum <= din[5:0];
+                    8'hA9: { block_ch3op1, fnum_ch3op1 } <= { latch_fnum3, din };
+                    8'hA8: { block_ch3op3, fnum_ch3op3 } <= { latch_fnum3, din };
+                    8'hAA: { block_ch3op2, fnum_ch3op2 } <= { latch_fnum3, din };
+                    8'hA4, 8'hA5, 8'hA6: latch_fnum  <= din[5:0];
+                    8'hAD, 8'hAC, 8'hAE: latch_fnum3 <= din[5:0];
                     default:;   // avoid incomplete-case warning
                 endcase
 

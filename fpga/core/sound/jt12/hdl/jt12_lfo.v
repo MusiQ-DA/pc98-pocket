@@ -75,15 +75,18 @@ module jt12_lfo(
 reg [6:0] cnt, limit;
 
 always @(*)
-	case( lfo_freq )	// same values as in MAME
-		3'd0: limit = 7'd108;
-		3'd1: limit = 7'd77;
-		3'd2: limit = 7'd71;
-		3'd3: limit = 7'd67;
-		3'd4: limit = 7'd62;
-		3'd5: limit = 7'd44;
-		3'd6: limit = 7'd8;
-		3'd7: limit = 7'd5;
+	// pc98-pocket local, after doublej472/MiSTer_PC9821: a step lasts N = 108, 77, 71,
+	// 67, 62, 44, 8, 5 samples (measured on a PC-9821Xe10), and cnt runs
+	// 0..limit, so limit is N-1. Upstream's steps were one sample long.
+	case( lfo_freq )
+		3'd0: limit = 7'd107;
+		3'd1: limit = 7'd76;
+		3'd2: limit = 7'd70;
+		3'd3: limit = 7'd66;
+		3'd4: limit = 7'd61;
+		3'd5: limit = 7'd43;
+		3'd6: limit = 7'd7;
+		3'd7: limit = 7'd4;
 	endcase
 
 always @(posedge clk) 

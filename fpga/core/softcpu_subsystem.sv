@@ -95,7 +95,8 @@ module softcpu_subsystem (
     input   [7:0] dock_key_code,  // last docked-keyboard make, for the key picker
     input         dock_key_ext,   // its E0 flag
     input         dock_key_stb,   // toggles per docked make; firmware change-detects it
-    input         osd_open_req,   // interact "Extra Options" requests the settings OSD
+    input         osd_open_req,   // bridge 0x54 written: every setting back to its default
+    input         pc_reset_req,   // interact "Reset PC" is holding the guest in reset
     input   [9:0] raster_w,       // presented raster size, for overlay placement
     input   [9:0] raster_h,
     input         dataslots_ready, // APF has finished the initial dataslot load
@@ -156,6 +157,7 @@ module softcpu_subsystem (
     output  [1:0] osd_stereo,
 
     output  [1:0] osd_gamepad,
+    output  [1:0] osd_mouse_speed,
 
     // Per-control key config {ext, Set-2 code}, one 9-bit entry per D-pad direction and button,
     // read out by pocket_keyboard one entry at a time (key_cfg_idx -> key_cfg_q, one clk_sys of
@@ -202,7 +204,7 @@ module softcpu_subsystem (
     always @(posedge clk_sys) begin
         if (clk_div == 3'd2)
             cont1_word <= {3'd0, dock_key_stb, dock_key_ext, dataslots_ready,
-                           osd_open_req, 1'b0, dock_key_code, cont1_key};
+                           osd_open_req, pc_reset_req, dock_key_code, cont1_key};
     end
 
     //
@@ -529,6 +531,7 @@ module softcpu_subsystem (
     localparam SET_IDX_CPU_CACHE = 5'd20;  // 0 = z86 cache on (default), 1 = off  // A3FEE bit 4: option ROM present in the D0000 window
     // index 8 is the D-pad preset, delivered through key_cfg rather than an osd_settings slot.
     localparam SET_IDX_GAMEPAD   = 5'd9;   // Controls
+    localparam SET_IDX_MOUSE_SPEED = 5'd12; // Hardware
     reg [7:0] osd_settings [0:31];
     wire settings_wr = sel_status && cpu_mem_wstrb[0] && cpu_mem_addr[4:2] == 3'd3;
     always @(posedge clk_pico) begin
@@ -544,6 +547,7 @@ module softcpu_subsystem (
     assign osd_stereo    = osd_settings[SET_IDX_STEREO][1:0];
 
     assign osd_gamepad   = osd_settings[SET_IDX_GAMEPAD][1:0];
+    assign osd_mouse_speed = osd_settings[SET_IDX_MOUSE_SPEED][1:0];
     assign osd_disk_led  = osd_settings[SET_IDX_DISK_LED][0];
     assign osd_extmem    = osd_settings[SET_IDX_EXTMEM][1:0];
     assign osd_dbl_skip  = osd_settings[SET_IDX_MODE200][0];

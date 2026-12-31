@@ -38,7 +38,7 @@ enum { OSD_NONE = 0, OSD_VKB, OSD_SETTINGS };
 static osd_fb_t osd;
 static uint16_t ui_prev;          // previous button state, for edge detection
 static uint8_t ui_mode;           // OSD_NONE / OSD_VKB / OSD_SETTINGS
-static uint8_t osd_open_prev;     // previous interact "Extra Options" request, for edge detection
+static uint8_t osd_reset_prev;     // previous "Reset all to Default" request, for edge detection
 static uint8_t ui_osd_top;        // VKB at the top of the screen instead of the bottom
 static uint32_t ui_raster;        // presented raster size, {h[25:16], w[9:0]}
 static int cur_key;               // selected key index
@@ -447,19 +447,28 @@ void vkb_ui_tick(void)
         osd_origin_write();
     }
 
-    // The interact "Extra Options" action toggles the settings OSD, edge-detected so a held level
-    // cannot double-fire. Pressing it again while the menu is up closes it -- the guaranteed
-    // opener is also the guaranteed closer regardless of the bindings.
-    uint8_t osd_open = CONT1_OSD_OPEN(raw) != 0;
-    if (osd_open && !osd_open_prev) {
-        if (ui_mode == OSD_SETTINGS) {
-            ui_mode = OSD_NONE;
-            osd_ctrl_write();
-        } else {
-            osd_enter_settings();
-        }
+    // The Pocket menu's Reset PC resets the guest without the firmware's help and holds it
+    // for ~14 ms: long enough for this tick to hand over the machine settings.
+    static uint8_t pc_reset_prev;
+    uint8_t pc_reset = CONT1_PC_RESET(raw) != 0;
+    if (pc_reset && !pc_reset_prev) {
+        settings_apply_at_reset();
     }
-    osd_open_prev = osd_open;
+    pc_reset_prev = pc_reset;
+
+    // The Pocket menu wrote bridge 0x54: "Reset all to Default", which
+    // writes the default of every entry in the list. Edge-detected so a held level cannot
+    // double-fire, and deaf for the first seconds: the Pocket may write entries at start-up,
+    // and that must never cost the user the saved settings.
+    static uint8_t osd_reset_armed;
+    if (rdcycle() > 3u * (CHIPSET_HZ / 6u)) {
+        osd_reset_armed = 1; // latched: rdcycle wraps after ten minutes
+    }
+    uint8_t osd_reset = CONT1_SETTINGS_RESET(raw) != 0;
+    if (osd_reset && !osd_reset_prev && osd_reset_armed) {
+        settings_reset_defaults(ui_mode == OSD_SETTINGS);
+    }
+    osd_reset_prev = osd_reset;
 
     uint16_t pressed = buttons & ~ui_prev;
     uint16_t released = ~buttons & ui_prev;

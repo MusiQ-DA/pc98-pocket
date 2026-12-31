@@ -19,6 +19,7 @@ module pc98_mouse_src #(
     input        [15:0] cont4_key,    // docked USB: report counter
     input        [15:0] cont4_trig,   // docked USB: Y delta
     input        [5:0]  pad,          // gamepad mouse mode: {B, A, right, left, down, up}, 0 when off
+    input        [1:0]  speed,        // 0 = normal, 1 = fast, 2 = faster, 3 = slow
     output reg signed [15:0] ev_dx,
     output reg signed [15:0] ev_dy,
     output reg               ev_v,
@@ -57,28 +58,33 @@ module pc98_mouse_src #(
             rpt_stable <= rpt_stable + 13'd1;
     end
 
-    // Report fields, little endian; deltas signed, Y positive downward.
-    wire signed [15:0] rpt_dx  = {joy_s[7:0], joy_s[15:8]};
-    wire signed [15:0] rpt_dy  = {trig_s[7:0], trig_s[15:8]};
+    // Report fields, little endian; deltas signed, Y positive downward. Twelve
+    // bits hold any report: no mouse moves 2047 counts between two of them.
+    wire signed [11:0] rpt_dx  = {joy_s[3:0], joy_s[15:8]};
+    wire signed [11:0] rpt_dy  = {trig_s[3:0], trig_s[15:8]};
     wire         [1:0] rpt_btn = joy_s[17:16];   // [0] = left, [1] = right
 
     //
-    // Sensitivity: scale each arriving report's deltas by 1/8 (tuned on
-    // hardware), rounding toward zero so both directions quantise alike, and
-    // carry the remainder per axis so slow motion is scaled rather than lost.
+    // Sensitivity: a report's deltas count 1/8 (Normal), 1/4 (Fast), 1/2
+    // (Faster) or 1/16 (Slow). The delta is shifted up and one fixed divide by
+    // 16 follows; its remainder is carried per axis, so slow motion is scaled
+    // rather than lost.
     //
-    reg signed [3:0] res_x = 4'sd0, res_y = 4'sd0;
+    reg [3:0] res_x = 4'd0, res_y = 4'd0;
 
-    function signed [16:0] tzshr3(input signed [16:0] v);
-        tzshr3 = v[16] ? -((-v) >>> 3) : (v >>> 3);
+    function signed [14:0] gain(input signed [11:0] v, input [1:0] s);
+        case (s)
+            2'd0:    gain = {{2{v[11]}}, v, 1'b0};
+            2'd1:    gain = {v[11], v, 2'b00};
+            2'd2:    gain = {v, 3'b000};
+            default: gain = {{3{v[11]}}, v};
+        endcase
     endfunction
 
-    wire signed [16:0] scl_x  = res_x + rpt_dx;
-    wire signed [16:0] scl_y  = res_y + rpt_dy;
-    wire signed [16:0] out_x  = tzshr3(scl_x);
-    wire signed [16:0] out_y  = tzshr3(scl_y);
-    wire signed [16:0] nres_x = scl_x - (out_x <<< 3);
-    wire signed [16:0] nres_y = scl_y - (out_y <<< 3);
+    wire signed [15:0] scl_x = gain(rpt_dx, speed) + $signed({12'd0, res_x});
+    wire signed [15:0] scl_y = gain(rpt_dy, speed) + $signed({12'd0, res_y});
+    wire signed [15:0] out_x = {{4{scl_x[15]}}, scl_x[15:4]};
+    wire signed [15:0] out_y = {{4{scl_y[15]}}, scl_y[15:4]};
 
     reg  [15:0] rpt_count = 16'd0;   // counter of the last consumed report
     reg  [1:0]  btn_q = 2'd0;        // last report's buttons
@@ -90,10 +96,12 @@ module pc98_mouse_src #(
     // (tuned on hardware); A and B act as the left and right buttons
     // alongside the docked mouse's.
     //
-    localparam [17:0] PAD_DIV = clk_rate / 200 - 1;   // 200 counts per second, minus one
+    localparam [18:0] PAD_SLOW = clk_rate / 100 - 1;   // 100 counts per second
+    // 200, 400, 800 or 100 counts per second
+    wire [18:0] pad_reload = (speed == 2'd3) ? PAD_SLOW : (PAD_SLOW >> 1) >> speed;
 
-    reg [17:0] pad_div = 18'd0;
-    wire       pad_tick = (pad_div == 18'd0) && (pad[3:0] != 4'd0);
+    reg [18:0] pad_div = 19'd0;
+    wire       pad_tick = (pad_div == 19'd0) && (pad[3:0] != 4'd0);
 
     wire signed [15:0] pad_dx = pad[3] ? 16'sd1 : pad[2] ? -16'sd1 : 16'sd0;
     wire signed [15:0] pad_dy = pad[1] ? 16'sd1 : pad[0] ? -16'sd1 : 16'sd0;
@@ -101,18 +109,18 @@ module pc98_mouse_src #(
     assign btn = btn_q | {pad[5], pad[4]};
 
     always @(posedge clk) begin
-        pad_div <= (pad_div == 18'd0) ? PAD_DIV : pad_div - 18'd1;
+        pad_div <= (pad_div == 19'd0) ? pad_reload : pad_div - 19'd1;
 
         if (rpt_new) begin
             rpt_count <= key_s;
             btn_q     <= rpt_btn;
-            res_x     <= nres_x[3:0];
-            res_y     <= nres_y[3:0];
+            res_x     <= scl_x[3:0];
+            res_y     <= scl_y[3:0];
         end
 
         ev_v  <= rpt_new | pad_tick;
-        ev_dx <= (rpt_new  ? out_x[15:0]  : 16'sd0) + (pad_tick ? pad_dx : 16'sd0);
-        ev_dy <= (rpt_new  ? out_y[15:0]  : 16'sd0) + (pad_tick ? pad_dy : 16'sd0);
+        ev_dx <= (rpt_new  ? out_x : 16'sd0) + (pad_tick ? pad_dx : 16'sd0);
+        ev_dy <= (rpt_new  ? out_y : 16'sd0) + (pad_tick ? pad_dy : 16'sd0);
     end
 
 endmodule

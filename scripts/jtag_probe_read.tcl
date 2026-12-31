@@ -92,7 +92,6 @@ proc rd {addr} {
 #   0x37       the TVRAM debug cell index itself
 #   0x38       guest-mem read: {busy, svc_addr[19:0], rdata} -- write slot
 #              0x84 launches an address, each read launches the next
-#              (jtag_gvram.tcl)
 #   0x39       slave GDC display regs, low: {disp_on, page-0xA4, analogue,
 #              5MHz clk, doubled-200, CSRFORM LR[4:0], SYNC AL[9:0],
 #              PITCH[7:0]}

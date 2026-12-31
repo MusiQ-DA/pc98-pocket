@@ -29,6 +29,8 @@
 #
 #   scripts/sim_cycle_table.sh [--check|--update] [speeds...]   (default: 0 1 2)
 set -euo pipefail
+# The model refuses to start on fewer cores than threads: a small CI runner has two.
+T=$(nproc 2>/dev/null || sysctl -n hw.ncpu); [ "$T" -le 4 ] || T=4
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 MODE=show
@@ -40,7 +42,7 @@ mkdir -p "$OUT"
 S=fpga/core; K=$S/chipset/HDL; Z8=$S/z86
 if [ ! -x "$OUT/obj/perf" ] || [ -n "${REBUILD:-}" ]; then
   verilator --binary --timing -Wno-fatal --top-module tb_mem_perf \
-    --threads 4 -MAKEFLAGS OPT_FAST=-O2 --Mdir "$OUT/obj" \
+    --threads "$T" -MAKEFLAGS OPT_FAST=-O2 --Mdir "$OUT/obj" \
     -Isim -I$S -I$S/common -I$Z8 -I$K -I$K/i8288/HDL \
     sim/tb_mem_perf.sv \
     $K/RAM.sv $K/Ready.sv $K/ce_generator.sv $K/i8288/HDL/i8288.sv \

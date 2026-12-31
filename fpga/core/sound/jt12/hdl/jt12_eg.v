@@ -139,8 +139,13 @@ jt12_eg_comb u_comb(
     .final_eg_out   ( eg_out_IV     )
 );
 
+// pc98-pocket local, after doublej472/MiSTer_PC9821 (and jotego/jt12 a779100): a key-off
+// that finds the SSG-EG output inverted goes on from the inverted level, the one
+// that was sounding. Upstream jumped to the other one, up to full volume.
+wire [9:0] eg_release_I = keyoff_now_I && ssg_inv_in_I ? 10'h200-eg_in_I : eg_in_I;
+
 always @(posedge clk) if(clk_en) begin
-    eg_in_II    <= eg_in_I;
+    eg_in_II    <= eg_release_I;
     attack_II   <= state_next_I[0];
     base_rate_II<= base_rate_I;
     ssg_en_II   <= ssg_en_I;

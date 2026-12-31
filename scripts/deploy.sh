@@ -103,7 +103,6 @@ fi
 # refused the correct PC-9801UX set. Its premise -- that the ITF's bank-switch
 # routine must have its continuation at the same address in the BIOS image --
 # is false, because that routine is COPIED INTO LOW RAM and run from there.
-# See scripts/check_rom_pair.py's header.
 
 # ---- 1. wait for the run ---------------------------------------------------
 CI="python3 scripts/tools/ci_run.py"
@@ -134,7 +133,9 @@ git diff --quiet "$SHA" -- firmware fpga 2>/dev/null \
     || say "NOTE: firmware/ or fpga/ here differs from the run's commit ${SHA:0:10}"
 
 SOURCE_COMMIT="$SHA" bash scripts/package.sh "$(dirname "$RBF")" || exit 1
-cp "$ROMS/bios.rom" "$ROMS/itf.rom" "$ROMS/font.rom" dist/pc98/Assets/pc98/MusiQ-DA.PC9801/
+cp "$ROMS/bios.rom" "$ROMS/font.rom" dist/pc98/Assets/pc98/MusiQ-DA.PC9801/
+# PC98_FREE_ITF=1 leaves NEC's ITF off the card, so the core's own starts it.
+[ "${PC98_FREE_ITF:-}" = 1 ] || cp "$ROMS/itf.rom" dist/pc98/Assets/pc98/MusiQ-DA.PC9801/
 # The softcore's firmware rides along as a slot, so a change to an on-screen
 # readout is a file copy rather than a Quartus compile. Built here rather than
 # assumed current.
@@ -201,7 +202,12 @@ fail=0
 mkdir -p "$VOL/Cores/MusiQ-DA.PC9801" "$VOL/Assets/pc98/MusiQ-DA.PC9801" "$VOL/Platforms"
 cp -R dist/pc98/Cores/MusiQ-DA.PC9801/* "$VOL/Cores/MusiQ-DA.PC9801/"
 cp dist/pc98/Assets/pc98/MusiQ-DA.PC9801/* "$VOL/Assets/pc98/MusiQ-DA.PC9801/"
-cp dist/pc98/Platforms/* "$VOL/Platforms/" 2>/dev/null || true
+A="$VOL/Assets/pc98/MusiQ-DA.PC9801"
+if [ "${PC98_FREE_ITF:-}" = 1 ] && [ -f "$A/itf.rom" ]; then
+    mv "$A/itf.rom" "$A/itf.rom.off"
+    say "itf.rom on the card set aside as itf.rom.off"
+fi
+cp -R dist/pc98/Platforms/* "$VOL/Platforms/"
 # The file picker browses Assets/pc98/common/ (where the user's own disks live),
 # not the core's private assets dir -- the test image goes there so it can be
 # picked like any other disk. A pinned `filename` in data.json does NOT
@@ -248,10 +254,14 @@ if [ "$PLAT" != "pc98" ]; then
     exit 1
 fi
 
+ITF_FILE=Assets/pc98/MusiQ-DA.PC9801/itf.rom
+[ "${PC98_FREE_ITF:-}" = 1 ] && ITF_FILE=""
 for f in Cores/MusiQ-DA.PC9801/bitstream.rbf_r Cores/MusiQ-DA.PC9801/core.json \
          Cores/MusiQ-DA.PC9801/data.json Assets/pc98/MusiQ-DA.PC9801/bios.rom \
-         Assets/pc98/MusiQ-DA.PC9801/itf.rom Assets/pc98/MusiQ-DA.PC9801/font.rom \
-         Assets/pc98/MusiQ-DA.PC9801/firmware.bin Platforms/pc98.json; do
+         Assets/pc98/MusiQ-DA.PC9801/font.rom \
+         Assets/pc98/MusiQ-DA.PC9801/pc98_itf.rom $ITF_FILE \
+         Assets/pc98/MusiQ-DA.PC9801/firmware.bin Platforms/pc98.json \
+         Platforms/_images/pc98.bin Cores/MusiQ-DA.PC9801/icon.bin; do
     if cmp -s "dist/pc98/$f" "$VOL/$f"; then
         say "  ok  $f"
     else

@@ -1235,6 +1235,7 @@ module core_top #(
     wire [7:0] osd_a3fee;
     wire [7:0] osd_a3ff2;
     wire [1:0] osd_gamepad;
+    wire [1:0] osd_mouse_speed;
     wire  [3:0] key_cfg_idx;   // per-control {ext, Set-2 code} file in the softcore: the scan's id,
     wire  [8:0] key_cfg_q;     //   its entry (one clock later),
     wire        key_cfg_diag;  //   and whether the D-pad preset is diagonal
@@ -1319,6 +1320,7 @@ module core_top #(
         .dock_key_ext               (dock_key_ext),
         .dock_key_stb               (dock_key_stb),
         .osd_open_req               (osd_open_req),
+        .pc_reset_req               (interact_reset),
         .raster_w                   (osd_raster_w),
         .raster_h                   (osd_raster_h),
         .dataslots_ready            (dataslots_ready | jtag_slots_ok),
@@ -1335,6 +1337,7 @@ module core_top #(
         .osd_spk_vol                (osd_spk_vol),
         .osd_stereo                 (osd_stereo),
         .osd_gamepad                (osd_gamepad),
+        .osd_mouse_speed            (osd_mouse_speed),
         .osd_disk_led               (osd_disk_led),
         .osd_extmem                 (osd_extmem),
         .osd_dbl_skip               (osd_dbl_skip),
@@ -1887,7 +1890,7 @@ module core_top #(
     // 18,480 ALMs; 0f87752's last green fit had 375 to spare): six
     // counters/latches (88 FFs), two incrementers and four mux arms for
     // a cache-debugging era the wild-fetch hunt does not use.
-    // jtag_snwatch.tcl reads 0x6c-0x6f as 0xDEADxx now -- restore from
+    // 0x6c-0x6f read 0xDEADxx now -- restore from
     // git if the snoop debugging resumes. The SHAPE note stays: they
     // were 16-bit FREE-RUNNING counters with FLAT enables because the
     // earlier nested-if saturating shape is what CI's Quartus S2T-died
@@ -2002,7 +2005,7 @@ module core_top #(
     // tlog_trap (write slot 0x0e bit9, shipped in 0f87752) stops the CPU
     // and freezes tlog + pc_hist on the SAME pc_wild condition, and with
     // the CPU parked the live slots 0xA8/0xA9 ARE the frozen snapshot.
-    // scripts/jtag_wildarm.tcl arms exactly that. Write slot 0x87 bit30
+    // Write slot 0x87 bit30
     // is accepted and ignored; 0xAA bit28 reads 0.
     //
     // The transition-catch latches: either one freezes the wedge tap
@@ -2235,7 +2238,7 @@ module core_top #(
             // 0x38: a guest-VRAM byte through the sequencer's service
             // channel -- write slot 0x84 launches the address's read, the
             // word below reports {busy, addr, data} and each completed
-            // read launches the next address. jtag_gvram.tcl walks ranges.
+            // read launches the next address.
             // 0x39/0x3a: the slave GDC's display registers as the graphics
             // fetch consumes them -- {disp_on, page-0xA4, analogue, 5MHz,
             // doubled-200, CSRFORM LR, SYNC AL, PITCH} low and
@@ -2246,7 +2249,7 @@ module core_top #(
             // 0x2D/0x2E: the CRT interrupt path (Peripherals dbg_crt) --
             // lo {IMR,ISR,IRR (master), spur_n[3:0], 0, pend, armed,
             // int_to_cpu}, hi {fire_n, isr_n, arm_n, lost_n[3:0],
-            // cancel_n[3:0]}. scripts/jtag_crtirq.tcl decodes it.
+            // cancel_n[3:0]}.
             // 0x2F: the bus bridge's INTA witness -- {bad_n, last_bad,
             // cut_n (AEN rising mid-acknowledge), last_vec}.
             // 0x82/0x83: graphics display-fetch underrun telemetry.
@@ -2254,7 +2257,7 @@ module core_top #(
             // {line_now, act_tgt, f_chunk, f_plane, cur_part, dbl,
             // disp_page, disp_on_c, fill_page, f_active}.
             // 0x84-0x86: the graphics display's black-band / PRAM-timing
-            // witness (pc98_gvram_display; scripts/jtag_blackband.tcl).
+            // witness (pc98_gvram_display).
             // 0x84 {band_cnt[15:0], pram_cnt[15:0]} -- frames with a run
             //      of >=8 all-black graphics lines / frames whose PRAM was
             //      rewritten while shown (deferred to the next frame).
@@ -2481,8 +2484,8 @@ module core_top #(
     // Interact "Reset PC" (0x50): stretch the one-shot write to a level, sync to the
     // chipset clock, and fold into the guest reset so the machine re-POSTs.
     reg [19:0] interact_reset_delay = 20'd0;
-    // Interact "Extra Options" (0x54): same one-shot stretch to the softcore, which
-    // opens the settings OSD (the guaranteed opener if Button Select was remapped).
+    // The Pocket's "Reset all to Default" (0x54): same one-shot stretch to
+    // the softcore, which puts every setting back to its default.
     reg [19:0] osd_open_delay = 20'd0;
     // Interact list settings: each latched write-only from its bridge address, then
     // synced into the core clock below.
@@ -2528,7 +2531,7 @@ module core_top #(
         if (bridge_wr) begin
             case (bridge_addr)
                 32'h0000_0050: interact_reset_delay <= 20'hFFFFF;  // Reset & Apply
-                32'h0000_0054: osd_open_delay       <= 20'hFFFFF;  // Extra Options (open OSD)
+                32'h0000_0054: osd_open_delay       <= 20'hFFFFF;  // settings to default
                 32'h0000_006C: wp_cfg_74a        <= bridge_wr_data[1:0];
             endcase
         end
@@ -2795,7 +2798,7 @@ module core_top #(
         // the trigger latches (freezing the wedge tap + pc_hist + tlog)
         // when the fetch cursor stays inside it for ~390 ms. Bit30 is
         // accepted and ignored (the wild-fetch trigger it once armed is
-        // retired; scripts/jtag_wildarm.tcl arms tlog_trap for the wild
+        // retired; tlog_trap is what is armed for the wild
         // catch). Clearing en[31] disarms.
         if (probe_wr_pulse && probe_waddr_c == 7'h07) begin
             poll_en <= probe_wdata_c[31];
@@ -2887,6 +2890,7 @@ module core_top #(
         .cont4_key    (mou_key_74a),
         .cont4_trig   (mou_trig_74a),
         .pad          (mouse_pad),
+        .speed        (osd_mouse_speed),
         .ev_dx        (mouse_dx),
         .ev_dy        (mouse_dy),
         .ev_v         (mouse_ev),

@@ -341,8 +341,9 @@ module tb_speed_fw;
         .bridge_rd_data_out (),
         .clk_pix (clk_sys), .osd_hcnt (10'd0), .osd_vcnt (10'd0),
         .osd_palette_idx (), .osd_in_area (),
-        .cont1_key (16'd0), .dock_key_code (8'd0), .dock_key_ext (1'b0), .dock_key_stb (1'b0),
-        .osd_open_req (osd_open),
+        .cont1_key ({1'b0, osd_open, 14'd0}), .dock_key_code (8'd0), .dock_key_ext (1'b0), .dock_key_stb (1'b0),
+        .osd_open_req (1'b0),
+        .pc_reset_req (1'b0),
         .raster_w (10'd640), .raster_h (10'd400),
         .dataslots_ready (1'b1),
         .soft_guest_hold (guest_hold), .soft_vid_blank (), .scsi_media (),
@@ -359,7 +360,7 @@ module tb_speed_fw;
         .vkb_key (), .vkb_stb (),
         .osd_palette (), .osd_cpu_speed (), .osd_bios_wr (),
         .osd_boost (), .osd_spk_vol (), .osd_stereo (),
-        .osd_gamepad (),
+        .osd_gamepad (), .osd_mouse_speed (),
         .key_cfg_idx (4'd0), .key_cfg_q (), .key_cfg_diag ()
     );
 
@@ -578,7 +579,7 @@ module tb_speed_fw;
         irq_window_begin;
         wait_us(20000);
         irq_window_end("irq_tick_osd_open");
-        // close again (the open action toggles)
+        // close again (SELECT toggles)
         osd_open <= 1'b1; wait_us(3000); osd_open <= 1'b0; wait_us(20000);
 
         if (quick) begin

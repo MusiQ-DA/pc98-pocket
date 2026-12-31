@@ -6,6 +6,8 @@
 #   scripts/sim_perf.sh              # default pace
 #   scripts/sim_perf.sh "+speed=3 +GRANT"
 set -euo pipefail
+# The model refuses to start on fewer cores than threads: a small CI runner has two.
+T=$(nproc 2>/dev/null || sysctl -n hw.ncpu); [ "$T" -le 4 ] || T=4
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 export PATH="/Applications/Docker.app/Contents/Resources/bin:$PATH"
@@ -25,7 +27,7 @@ docker run --rm -v "$PWD":/work -w /work pc98-sim bash -lc "
   set -e
   S=fpga/core; K=\$S/chipset/HDL; Z8=\$S/z86
   verilator --binary --timing -Wno-fatal --top-module tb_mem_perf \
-    --threads 4 -MAKEFLAGS OPT_FAST=-O2 \
+    --threads "$T" -MAKEFLAGS OPT_FAST=-O2 \
     -Isim -I\$S -I\$S/common -I\$Z8 -I\$K -I\$K/i8288/HDL \
     sim/tb_mem_perf.sv \
     \$K/RAM.sv \$K/Ready.sv \$K/ce_generator.sv \$K/i8288/HDL/i8288.sv \

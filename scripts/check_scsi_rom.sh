@@ -5,15 +5,29 @@
 # disease the firmware job exists for: the bitstream $readmemh's a file
 # nothing rebuilds.
 #
+# The same for the free ITF the package ships: fpga/pc98_itf.rom is the
+# assembled fpga/pc98_itf.asm.
+#
 # Usage: check_scsi_rom.sh          verify committed hex == fresh assembly
 #        check_scsi_rom.sh --write  regenerate the committed hex
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BIN=$(mktemp)
-trap 'rm -f "$BIN"' EXIT
+trap 'rm -f "$BIN" "$BIN.itf"' EXIT
 
 nasm -f bin -o "$BIN" fpga/pc98_scsi_rom.asm
+
+nasm -f bin -o "$BIN.itf" fpga/pc98_itf.asm
+if [ "${1:-}" = "--write" ]; then
+    cp "$BIN.itf" fpga/pc98_itf.rom
+    echo "fpga/pc98_itf.rom regenerated"
+elif cmp -s "$BIN.itf" fpga/pc98_itf.rom; then
+    echo "pc98_itf.rom matches pc98_itf.asm"
+else
+    echo "pc98_itf.rom is STALE -- run scripts/check_scsi_rom.sh --write"
+    exit 1
+fi
 
 # 4096 bytes, one byte per line of hex -- the $readmemh image.
 python3 - "$BIN" <<'PY'

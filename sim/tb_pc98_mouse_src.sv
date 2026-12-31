@@ -3,8 +3,8 @@
 // The contract under test:
 //
 //   1. a dock report is consumed once its three words have sat stable for
-//      the snapshot window, and arrives on ev_* scaled by 1/8 with the
-//      remainder carried into the next report,
+//      the snapshot window, and arrives on ev_* scaled by 1/8 (Normal; the
+//      speed setting picks 1/16 to 1/2), the remainder carried into the next,
 //   2. a held D-pad direction steps once per pad tick and pad A/B merge
 //      into the button bits.
 //
@@ -30,6 +30,7 @@ module tb_pc98_mouse_src;
     logic [15:0] cont4_key  = 16'd0;
     logic [15:0] cont4_trig = 16'd0;
     logic  [5:0] pad        = 6'd0;
+    logic  [1:0] speed      = 2'd0;
 
     wire signed [15:0] ev_dx, ev_dy;
     wire               ev_v;
@@ -41,6 +42,7 @@ module tb_pc98_mouse_src;
         .cont4_key (cont4_key),
         .cont4_trig(cont4_trig),
         .pad       (pad),
+        .speed     (speed),
         .ev_dx     (ev_dx),
         .ev_dy     (ev_dy),
         .ev_v      (ev_v),
@@ -137,6 +139,24 @@ module tb_pc98_mouse_src;
             $display("FAIL: %0d pad steps in ~2.5 ticks, want 2", ev_count);
         end
         pad = 6'd0;
+
+        // ---- 5: the four speeds, both ways ----------------------------------
+        for (int v = 0; v < 4; v++) begin
+            speed = 2'(v);
+            report(2'b00, 16'sd48, -16'sd48, 16'(10 + 2*v));
+            wait_rpt;
+            i = (v == 0) ? 6 : (v == 1) ? 12 : (v == 2) ? 24 : 3;
+            expect_eq(cap_dx, i, "dx at this speed");
+            expect_eq(cap_dy, -i, "dy at this speed");
+        end
+        // Slow keeps what it does not deliver yet: 16 x -1 is one step.
+        ev_count = 0;
+        for (int v = 0; v < 16; v++) begin
+            report(2'b00, -16'sd1, 16'sd1, 16'(30 + v));
+            wait_rpt;
+            ev_count += cap_dx;
+        end
+        expect_eq(ev_count, -1, "slow motion adds up");
 
         if (errors == 0)
             $display("RESULT: PASS");

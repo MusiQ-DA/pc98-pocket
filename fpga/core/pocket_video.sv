@@ -21,10 +21,10 @@ module pocket_video (
     input             HBlank,
     input             VBlank,
     // Config / clock-mux state
-    input      [2:0]  palette_cfg,
+    input      [2:0]  palette_cfg,   // Screen Color: 0 as it is, 1-2 a pc98_lcd_screen
     // The Pocket's Display Mode is a grayscale LCD (OS Notify 00B8 bit0,
     // clk_pix-synchronised): the whole presented picture, OSD included,
-    // goes out as luma on all three channels.
+    // goes out in pc98_lcd_screen's greys.
     input             grayscale,
     input             disk_led,   // on-screen disk-access lamp (stretched level)
     input             vid_blank,
@@ -52,16 +52,9 @@ module pocket_video (
     output            video_rgb_clock_90
 );
 
-    //
-    // Palette tint: gone. The monochrome-monitor tints (Display setting,
-    // palette_cfg 1-7) cost three luma multipliers and a 24-bit 8-way mux
-    // in a device that is out of LABs; the picture is always full colour.
-    // palette_cfg stays on the port list (the OSD setting slot is kept for
-    // the save blob's layout) and is ignored.
     wire [7:0]  tr = {r, 2'b00};
     wire [7:0]  tg = {g, 2'b00};
     wire [7:0]  tb = {b, 2'b00};
-    wire        _unused_palette = &{1'b0, palette_cfg};
 
     //
     // Card blanking
@@ -255,16 +248,18 @@ module pocket_video (
                            : lamp_in       ? 24'hE0A020
                            : thin_line     ? 24'd0
                            :                 {tr, tg, tb};
-    // Luma for the grayscale LCD modes: (5R + 9G + 2B) / 16, i.e. weights
-    // 0.3125/0.5625/0.125 against BT.601's 0.299/0.587/0.114 -- shifts and
-    // three adds, no multipliers (the tint removal above is why). 255 in
-    // all channels sums to 4080, so the top byte of the 12-bit sum is the
-    // full 0..255 range.
-    wire [11:0] luma_sum = {4'd0, overlay[23:16]} + {2'd0, overlay[23:16], 2'd0}
-                         + {4'd0, overlay[15:8]}  + {1'd0, overlay[15:8],  3'd0}
-                         + {3'd0, overlay[7:0],  1'd0};
-    wire [7:0]  luma     = luma_sum[11:4];
-    wire [23:0] pix_out  = grayscale ? {luma, luma, luma} : overlay;
+    // Screen Color, or the Pocket's Grayscale LCD mode, which takes only grey:
+    // screen 0 is the monochrome LCD without its tint. The overlay goes through it as well.
+    wire        lcd = grayscale | (palette_cfg != 3'd0);
+    wire [23:0] lcd_rgb;
+    pc98_lcd_screen u_lcd_screen (
+        .r      (overlay[23:20]),
+        .g      (overlay[15:12]),
+        .b      (overlay[7:4]),
+        .screen (grayscale ? 2'd0 : palette_cfg[1:0]),
+        .rgb    (lcd_rgb)
+    );
+    wire [23:0] pix_out = lcd ? lcd_rgb : overlay;
     always @(posedge clk_pix) begin
         vid_de  <= vid_de_now;
         vid_rgb <= vid_de_now ? pix_out : {8'd0, vid_slot, 13'd0};

@@ -102,8 +102,8 @@ module pc98_gvram_display #(
     // Underrun telemetry for the JTAG probe -- the counters described at
     // the bottom of the file, plus the live FSM/line state.
     output wire [63:0] dbg,
-    // Black-band / PRAM-timing witness for the JTAG probe (slots 0x84-0x86,
-    // scripts/jtag_blackband.tcl) -- see "black-band witness" at the bottom.
+    // Black-band / PRAM-timing witness for the JTAG probe (slots
+    // 0x84-0x86) -- see "black-band witness" at the bottom.
     output wire [95:0] dbg_band
 );
 
