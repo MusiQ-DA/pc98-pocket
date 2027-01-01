@@ -96,6 +96,17 @@ from a NEC dump.
 
 ## Using it
 
+**Starting a game:** put its first disk in Floppy A (or a hard-disk image in
+Hard Disk), then press Select and choose Reset PC. The machine only boots from
+a disk at power-on or reset, so choosing an image while it runs starts nothing.
+
+- "How many files" or "Ok" on the screen is the built-in BASIC: no bootable
+  disk was found.
+- At a DOS prompt such as `A:\>` the disk did boot; type the name of the
+  game's program. L1 opens the on-screen keyboard, and `DIR` lists the files.
+
+The rest:
+
 - Disk images go in the Pocket's data slots (fdd A/B, SCSI HDD); the
   firmware shuttles sectors between the slots and the chipset.
 - The Settings overlay (per-gamepad button) configures CPU speed, BIOS
