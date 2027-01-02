@@ -43,8 +43,8 @@ An 80286-class PC-9801: the VX/UX-era machine, not a 9821. Concretely:
   expects.
 - **Hard disk**: a PC-9801-55-class SCSI board at 0CC0h-0CC7h with its
   INT 1Bh disk BIOS at D2000, backed by .hdi / .nhd / .hdd (Virtual98) /
-  .hdn (flat) images with 512-byte sectors, each served with its own
-  geometry. It boots after the floppies, like the real BIOS's standard
+  .hdn (flat) images with 256-, 512- or 1024-byte sectors, each served
+  with its own geometry. It boots after the floppies, like the real BIOS's standard
   order, or alone with Boot Device = SCSI HD.
 - **Input**: PC-98 keyboard interface (8251 at 41h/43h) driven from the
   Pocket's buttons -- remappable in Settings -- plus an on-screen

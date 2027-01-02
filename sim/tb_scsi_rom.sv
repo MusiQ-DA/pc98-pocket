@@ -120,6 +120,7 @@ module tb_scsi_rom;
     );
 
     int errors = 0;
+    logic [7:0] rom [0:4095];
 
     task automatic check(input int a, input logic [7:0] lo, input logic [7:0] hi);
         cpu_address = 20'(a);
@@ -139,6 +140,7 @@ module tb_scsi_rom;
 
     initial begin
         $display("=== scsi rom option-ROM decode ===");
+        $readmemh("fpga/core/pc98_scsi_rom.hex", rom);
         repeat (20) @(posedge clock);
         reset = 0; sdram_reset = 0;
         repeat (20) @(posedge clock);
@@ -149,33 +151,19 @@ module tb_scsi_rom;
         check(20'hD200A, 8'hAA, 8'h90);   // even byte: lo=AA, hi=pad byte
         // The four POST phase entries are at 0x0C/0x0F/0x12/0x15 and the
         // INT 1Bh dispatch entry at 0x18.
-        check(20'hD200C, 8'hE9, 8'h9B);   // word@0x0C = E9 9B -> jmp post_init
+        check(20'hD200C, 8'hE9, rom[13]); // jmp post_init
         check(20'hD200F, 8'hE9, 8'hE9);   // odd byte: hi lane = the byte itself
         check(20'hD2012, 8'hCB, 8'h90);   // pass 3 (before the FDDs): retf
         check(20'hD2015, 8'hE9, 8'hE9);   // pass 4, the boot sweep: jmp post_boot
         check(20'hD2018, 8'h56, 8'h57);   // handler: push si / push di
         check(20'hD201E, 8'h50, 8'h50);   // the locals pushes
-        // Bytes the dispatch table registration must contain: post_common
-        // at 0x59C claims the flag (np21w's C2) and writes the segment byte
-        // to 0x4B2/0x4BA (the 0x2x and 0xAx devtype slots).
-        check(20'hD259C, 8'hC6, 8'h07);   // mov byte [bx],0C2h
-        check(20'hD259E, 8'hC2, 8'h8C);   //   ... C2, then mov ax,cs
-        check(20'hD25A3, 8'hA2, 8'hA2);   // mov [0x04B2],al (odd: hi=lo)
-        check(20'hD25A6, 8'hA2, 8'hBA);   // mov [0x04BA],al (even: hi = imm lo)
-        // The transfer loop rebuilds CX after issue_xfer -- the mailbox
-        // poll consumes it, and pull_in/pull_skip take their count from it.
-        check(20'hD2222, 8'h8B, 8'h4E);   // mov cx,[bp-14]; shl cx,9
-        check(20'hD2225, 8'hC1, 8'hC1);   //   (odd: hi=lo)
-        // The disk-init and boot paths exist inside the image.
-        check(20'hD244E, 8'hBF, 8'hA0);   // disk_init: mov di,0x05A0
-        // ... which also clears and fills the NEC scsiinf table at 0x460,
-        // where the -55 BIOS keeps it and the DOS IPL's boot menu reads it.
-        check(20'hD2459, 8'h60, 8'h60);   // mov di,0x0460 (operand)
-        check(20'hD2522, 8'h60, 8'h04);   // mov [0x0460],ax (operand)
-        check(20'hD262C, 8'h9A, 8'h00);   // post_boot: call 1FC0:0000
-        check(20'hD263A, 8'hCB, 8'hFF);   // post_boot's retf, then open pad
+        // Every other byte of the window against the assembled image, so an
+        // edit to the ROM source moves nothing here: an even address shows
+        // its own byte low and the next one high, an odd one its byte on
+        // both. check_scsi_rom.sh ties the image to its source.
+        for (int i = 0; i < 4096; i++)
+            check(20'hD2000 + i, rom[i], i[0] ? rom[i] : rom[i + 1]);
         // Image padding and the window boundary.
-        check(20'hD263B, 8'hFF, 8'hFF);   // odd byte past the code
         check(20'hD2FFF, 8'hFF, 8'hFF);   // last byte of the window
         check(20'hD3000, 8'hFF, 8'h00);   // next 4KB slot: the empty window
         check(20'hD1FFF, 8'hFF, 8'h00);   // the slot below

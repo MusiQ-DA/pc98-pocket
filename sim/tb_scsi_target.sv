@@ -13,6 +13,7 @@
 // build (`scsi_fw_host probe`), so the bench serves the same base offset and
 // geometry the firmware would:
 //   +hddimg=FILE +hdd_base=N +hdd_c=N +hdd_h=N +hdd_s=N +hdd_n=SECTORS
+//   +hdd_b=BYTES, the sector size (default 512)
 //
 // Commands: TEST UNIT READY, REQUEST SENSE, FORMAT/REZERO/SEEK (no-ops),
 // INQUIRY, MODE SENSE(6) pages 3/4/3F, READ CAPACITY, READ(10), WRITE(10)
@@ -22,7 +23,7 @@
 `timescale 1ns/1ps
 
 module tb_scsi_target #(
-    parameter int MAX_BYTES = 8 * 1024 * 1024,
+    parameter int MAX_BYTES = 16 * 1024 * 1024,
     parameter int LATENCY   = 400           // clocks from request to work
 ) (
     input  wire        clk,
@@ -51,6 +52,7 @@ module tb_scsi_target #(
     logic [7:0] img [0:MAX_BYTES-1];
     int img_len = 0;
     int base = 0, cyls = 0, heads = 0, spt = 0, sectors = 0;
+    int bsize = 512;
     bit present = 0;
     logic [7:0] sense_key = 0, asc = 0;
 
@@ -68,8 +70,9 @@ module tb_scsi_target #(
             void'($value$plusargs("hdd_h=%d", heads));
             void'($value$plusargs("hdd_s=%d", spt));
             void'($value$plusargs("hdd_n=%d", sectors));
+            void'($value$plusargs("hdd_b=%d", bsize));
             present = (img_len > 0) && (sectors > 0)
-                   && (base + sectors * 512 <= img_len);
+                   && (base + sectors * bsize <= img_len);
             $display("SCSI target: %s %0d bytes, base %0d, C/H/S %0d/%0d/%0d, %0d sectors%s",
                      p, img_len, base, cyls, heads, spt, sectors,
                      present ? "" : "  -- NOT MOUNTED");
@@ -150,13 +153,13 @@ module tb_scsi_target #(
         b[1] = 0; b[2] = 0; b[3] = 8'(bdl);
         if (bdl != 0) begin
             b[5] = 8'(blocks >> 16); b[6] = 8'(blocks >> 8); b[7] = 8'(blocks);
-            b[10] = 8'h02;
+            b[10] = 8'(bsize >> 8);
             n = 12;
         end
         if (p3) begin
             b[n] = 8'h03; b[n+1] = 8'h16;
             b[n+10] = 8'(spt >> 8); b[n+11] = 8'(spt);
-            b[n+12] = 8'h02; b[n+15] = 8'h01; b[n+20] = 8'h40;
+            b[n+12] = 8'(bsize >> 8); b[n+15] = 8'h01; b[n+20] = 8'h40;
             n += 24;
         end
         if (p4) begin
@@ -215,25 +218,25 @@ module tb_scsi_target #(
                                begin_reply();
                                put(8'((sectors - 1) >> 24)); put(8'((sectors - 1) >> 16));
                                put(8'((sectors - 1) >> 8));  put(8'(sectors - 1));
-                               put(0); put(0); put(8'h02); put(0);
+                               put(0); put(0); put(8'(bsize >> 8)); put(0);
                                ok();
                            end
                     8'h28, 8'h2A: begin
                         lba = {cdb[2], cdb[3], cdb[4], cdb[5]};
                         cnt = {cdb[7], cdb[8]};
-                        if (cnt > 16) cnt = 16;
+                        if (cnt > 8192 / bsize) cnt = 8192 / bsize;
                         if (!present) fail(8'h02, 8'h3A);
                         else if (lba + cnt > sectors) fail(8'h05, 8'h21);
                         else if (cdb[0] == 8'h28) begin
                             begin_reply();
-                            for (int i = 0; i < cnt * 512; i++)
-                                put(img[base + lba * 512 + i]);
+                            for (int i = 0; i < cnt * bsize; i++)
+                                put(img[base + lba * bsize + i]);
                             ok();
                         end else begin
-                            for (int i = 0; i < cnt * 512; i++) begin
+                            for (int i = 0; i < cnt * bsize; i++) begin
                                 logic [7:0] v;
                                 get_buf(i, v);
-                                img[base + lba * 512 + i] = v;
+                                img[base + lba * bsize + i] = v;
                             end
                             @(negedge clk); wrptr_clr = 1;
                             ok();

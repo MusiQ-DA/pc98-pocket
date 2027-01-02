@@ -116,7 +116,7 @@ verilator --binary --timing -Wno-fatal --top-module tb_pc98_boot $CPU_DEF \
     $R/$S/pc98_cpu_bus_bridge.sv \
     $R/$S/pc98_fdc_glue.sv $R/$S/common/floppy.v $R/$S/common/simple_fifo.v \
     $R/sim/tb_fdd_dma_model.sv $R/$S/pc98_kbd_8251.sv \
-    $R/$S/pc98_scsi.sv $R/sim/tb_scsi_target.sv \
+    $R/$S/pc98_scsi.sv $R/$S/pc98_upd4990.sv $R/sim/tb_scsi_target.sv \
     $R/$K/ce_generator.sv $R/$K/i8288/HDL/i8288.sv \
     $R/$K/i8253/HDL/i8253.sv $R/$K/i8253/HDL/i8253_Counter.sv \
     $R/$K/i8253/HDL/i8253_Control_Logic.sv \

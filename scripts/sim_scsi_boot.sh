@@ -5,7 +5,7 @@
 # real pc98_scsi window at 0xCC0, and tb_scsi_target serving a test image
 # laid out the way the shipped firmware mounts it (scsi_fw_host probe).
 #
-#   scripts/sim_scsi_boot.sh [hdn|nhd|hdi] [+plusarg ...]
+#   scripts/sim_scsi_boot.sh [hdn|nhd|hdi|hdi256] [+plusarg ...]
 #
 # The image is testdisk/build_hdd.sh --sim's: hdd_test.asm as the IPL, a
 # "GEO!" stamp in the last sector of the format's own C x H x S. Pass when
@@ -20,18 +20,19 @@ set -euo pipefail
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 FMT=hdn
-case "${1:-}" in hdn|nhd|hdi) FMT=$1; shift ;; esac
+case "${1:-}" in hdn|nhd|hdi|hdi256) FMT=$1; shift ;; esac
 
 OUT="${SIM_OUT:-${TMPDIR:-/tmp}/pc98scsiboot}"
 mkdir -p "$OUT"
 [ -f testdisk/build_hdd.sh ] || { echo "sim_scsi_boot: testdisk/ missing (local only, see AGENTS.md)" >&2; exit 2; }
 bash testdisk/build_hdd.sh --sim "$OUT/img"
 SIM_OUT="$OUT" bash scripts/sim_scsi_fw.sh selftest
-IMG="$(cd "$OUT/img" && pwd)/hdd_test.$FMT"     # the bench runs from $OUT/boot
+# the bench runs from $OUT/boot; HDD_IMG=FILE boots another image instead
+IMG="${HDD_IMG:-$(cd "$OUT/img" && pwd)/hdd_test.$FMT}"
 GEO=$("$OUT/scsi_fw_host" probe "$IMG")
 echo "firmware mounts $IMG as: $GEO"
-eval "$GEO"     # base= cyl= heads= spt= sectors=
+eval "$GEO"     # base= cyl= heads= spt= sectors= bsize=
 
-SIM_OUT="$OUT/boot" exec bash scripts/sim_pc98_boot.sh --z86 \
+SIM_OUT="$OUT/boot" exec bash scripts/sim_pc98_boot.sh \
     +hddimg="$IMG" +hdd_base="$base" +hdd_c="$cyl" +hdd_h="$heads" \
-    +hdd_s="$spt" +hdd_n="$sectors" "$@"
+    +hdd_s="$spt" +hdd_n="$sectors" +hdd_b="$bsize" "$@"

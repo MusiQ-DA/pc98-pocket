@@ -52,7 +52,8 @@
 #define CDB_BASE 0x03
 #define CDB_MAX  12
 
-static uint32_t scsi_sectors;      // image size, 512-byte blocks; 0 = no disk
+static uint32_t scsi_sectors;      // image size in blocks; 0 = no disk
+static uint32_t scsi_shift = 9;    // log2 of the block size: 8, 9 or 10
 static uint32_t scsi_base;         // file byte offset of LBA 0 (past any header)
 static uint32_t scsi_cyls;         // the geometry MODE SENSE pages 3/4 report:
 static uint32_t scsi_heads;        //   the header's for an NHD/HDI/VHD image,
@@ -126,16 +127,15 @@ static void scsi_ok(void)
     scsi_complete(SCSI_GOOD);
 }
 
-// Move one 512-byte sector from the image into the buffer. The dataslot lands
-// it in the bridge RAM a 32-bit word at a time; the buffer takes bytes, little
-// end first, so the image's byte order survives.
-static int scsi_push_sector(uint32_t lba)
+// Move up to 512 bytes at file offset `at` from the image into the buffer. The
+// dataslot lands them in the bridge RAM a 32-bit word at a time; the buffer
+// takes bytes, little end first, so the image's byte order survives.
+static int scsi_push(uint32_t at, uint32_t bytes)
 {
-    if (!tds_transfer(HDD0_SLOT_ID, scsi_base + lba * SECTOR_BYTES, FDD_TDS_READ,
-                      SECTOR_BYTES))
+    if (!tds_transfer(HDD0_SLOT_ID, at, FDD_TDS_READ, bytes))
         return 0;
     *FDD_BRAM_ADDR = 0;
-    for (int i = 0; i < SECTOR_WORDS; i++) {
+    for (uint32_t i = 0; i < bytes >> 2; i++) {
         uint32_t w = *FDD_BRAM_RDATA;
         scsi_put((uint8_t) (w & 0xFF));
         scsi_put((uint8_t) ((w >> 8) & 0xFF));
@@ -146,28 +146,29 @@ static int scsi_push_sector(uint32_t lba)
     return 1;
 }
 
-static int scsi_drain_sector(uint32_t lba)
+static int scsi_drain(uint32_t at, uint32_t bytes)
 {
     // A read that timed out earlier may still land in the words filled here.
     if (!tds_idle(DISK_SPIN_LIMIT))
         return 0;
     *FDD_BRAM_ADDR = 0;
-    for (int i = 0; i < SECTOR_WORDS; i++) {
+    for (uint32_t i = 0; i < bytes >> 2; i++) {
         uint32_t b0 = scsi_get();
         uint32_t b1 = scsi_get();
         uint32_t b2 = scsi_get();
         uint32_t b3 = scsi_get();
         *FDD_BRAM_WDATA = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
     }
-    return tds_transfer(HDD0_SLOT_ID, scsi_base + lba * SECTOR_BYTES, FDD_TDS_WRITE,
-                        SECTOR_BYTES);
+    return tds_transfer(HDD0_SLOT_ID, at, FDD_TDS_WRITE, bytes);
 }
 
-// The buffer is 8 KB, so a command moves at most sixteen blocks. The option ROM
+// The buffer is 8 KB, so a command moves at most sixteen 512-byte blocks (32 of
+// 256 bytes, 8 of 1 KB). It goes in 512-byte pieces whatever the block size: a
+// dataslot transfer costs about the same for 256 bytes as for 512. The option ROM
 // splits anything larger itself; a longer request from a driver of its own is
 // refused before any data moves -- a short transfer reported as GOOD would lose
 // the rest of a write.
-#define SCSI_MAX_BLOCKS 16
+#define SCSI_MAX_BLOCKS (8192u >> scsi_shift)
 
 static void scsi_do_read(uint32_t lba, uint32_t blocks)
 {
@@ -180,13 +181,17 @@ static void scsi_do_read(uint32_t lba, uint32_t blocks)
     }
     scsi_rewind_write();
     scsi_buf_seek(0);
-    for (uint32_t i = 0; i < blocks; i++) {
-        if (!scsi_push_sector(lba + i)) {
+    uint32_t at = scsi_base + (lba << scsi_shift);
+    for (uint32_t left = blocks << scsi_shift; left; ) {
+        uint32_t n = left < SECTOR_BYTES ? left : SECTOR_BYTES;
+        if (!scsi_push(at, n)) {
             scsi_fail(SENSE_NOT_READY, 0x11); // unrecovered read error
             return;
         }
-        HB_MARK(0x31);  // block pushed
-        // Between blocks the bridge RAM and the dataslot engine are free and
+        HB_MARK(0x31);  // piece pushed
+        at += n;
+        left -= n;
+        // Between pieces the bridge RAM and the dataslot engine are free and
         // nothing of ours is half-latched but the buffer pointer, which only
         // this service moves: let a waiting GDC draw or floppy sector in.
         svc_maybe_yield(SVC_SCSI);
@@ -209,12 +214,16 @@ static void scsi_do_write(uint32_t lba, uint32_t blocks)
         return;
     }
     scsi_buf_seek(0);
-    for (uint32_t i = 0; i < blocks; i++) {
-        if (!scsi_drain_sector(lba + i)) {
+    uint32_t at = scsi_base + (lba << scsi_shift);
+    for (uint32_t left = blocks << scsi_shift; left; ) {
+        uint32_t n = left < SECTOR_BYTES ? left : SECTOR_BYTES;
+        if (!scsi_drain(at, n)) {
             scsi_fail(SENSE_NOT_READY, 0x0C); // write error
             return;
         }
-        svc_maybe_yield(SVC_SCSI); // between blocks, as the read does
+        at += n;
+        left -= n;
+        svc_maybe_yield(SVC_SCSI); // between pieces, as the read does
     }
     scsi_ok();
 }
@@ -255,7 +264,8 @@ static void scsi_do_read_capacity(void)
     scsi_put((uint8_t) (last >> 16));
     scsi_put((uint8_t) (last >> 8));
     scsi_put((uint8_t) last);
-    scsi_put(0); scsi_put(0); scsi_put(2); scsi_put(0);   // 512-byte blocks
+    scsi_put(0); scsi_put(0);                             // block length
+    scsi_put((uint8_t) (1u << (scsi_shift - 8))); scsi_put(0);
     scsi_rewind_read();
     scsi_ok();
 }
@@ -326,8 +336,8 @@ static void scsi_do_mode_sense(const uint8_t *cdb)
         ms_put(blocks >> 8);
         ms_put(blocks);
         ms_put(0);
-        ms_put(0);              // block length 0x000200
-        ms_put(2);
+        ms_put(0);              // block length, 24 bits
+        ms_put(1u << (scsi_shift - 8));
         ms_put(0);
     }
     if (p3) {                   // format device page
@@ -336,8 +346,8 @@ static void scsi_do_mode_sense(const uint8_t *cdb)
         ms_zero(8);             // zone and alternate counts
         ms_put(scsi_spt >> 8);
         ms_put(scsi_spt);
-        ms_put(SECTOR_BYTES >> 8);
-        ms_put(SECTOR_BYTES & 0xFF);
+        ms_put(1u << (scsi_shift - 8));   // bytes per sector
+        ms_put(0);
         ms_put(0);              // interleave 1
         ms_put(1);
         ms_zero(4);             // track / cylinder skew
@@ -516,9 +526,10 @@ static int hdr_sig(const char *sig)
 // Until this mount the service read every image as flat, so an NHD served its
 // header as the IPL and an HDI its 4 KB header -- nothing but a flat file
 // could ever boot, though data.json offers all four extensions.
-// The board moves 512-byte sectors only: a header declaring any other size
-// (256-byte SASI-made HDIs, mostly) is refused, so the BIOS sees NOT READY
-// rather than reads at the wrong stride.
+// The header's sector size is the disk's block size: 256, 512 or 1024 bytes, as
+// np21w takes on its SCSI interface (256 is what an HDI made for a SASI disk
+// has). Any other size is refused, so the BIOS sees NOT READY rather than reads
+// at the wrong stride.
 //
 // Returns 0 when the header read itself failed. That is NOT "no header":
 // falling through to flat then served an NHD's 512-byte header as LBA 0 --
@@ -534,6 +545,7 @@ static int scsi_probe(uint32_t bytes)
     if (!hdr_read())
         return 0;
     scsi_base = 0;
+    scsi_shift = 9;
     scsi_spt = 25;
     scsi_heads = 8;
     scsi_sectors = 0;
@@ -567,13 +579,14 @@ static int scsi_probe(uint32_t bytes)
         }
     }
     if (ssize) {
-        if (ssize != SECTOR_BYTES || (hsize & 3) || hsize >= bytes
+        if ((ssize != 256 && ssize != 512 && ssize != 1024) || (hsize & 3) || hsize >= bytes
             || s == 0 || s > 255 || hd == 0 || hd > 255
             || c == 0 || c > 0xFFFF) {
             scsi_sectors = 0;                  // a format this board cannot serve
             return 1;
         }
-        uint32_t fits = (bytes - hsize) >> 9;
+        scsi_shift = (ssize == 256) ? 8 : (ssize == 512) ? 9 : 10;
+        uint32_t fits = (bytes - hsize) >> scsi_shift;
         if (!total) total = c * hd * s;
         scsi_base = hsize;
         scsi_spt = s;
@@ -632,11 +645,11 @@ void scsi_eject(void)
         scsi_eject_req = 1;
 }
 
-// The mounted image's 512-byte block count for the OSD, 0 when there is none
+// The mounted image's size in 512-byte units for the OSD, 0 when there is none
 // or an eject is already on its way.
 uint32_t scsi_mounted_sectors(void)
 {
-    return scsi_eject_req ? 0 : scsi_sectors;
+    return scsi_eject_req ? 0 : (scsi_sectors << (scsi_shift - 8)) >> 1;
 }
 
 void scsi_init(void)

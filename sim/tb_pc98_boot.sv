@@ -1144,6 +1144,28 @@ module tb_pc98_boot;
     // exactly what MEMORY 128KB OK was reporting on a 640 KB machine.
     // 0x35 is a latch here too, resetting to F9 and answering the 0x37 bit
     // set/reset -- bit 7 is the shutdown flag the ITF clears before OUT 0F0h.
+    // The calendar chip behind ports 20h/33h, wired as Peripherals.sv does.
+    // Without it every time read returns the same second, and MS-DOS 6's
+    // two-second F5/F8 wait never ends. The clock runs ten times fast.
+    logic [47:0] rtc_time = {8'h00, 8'h34, 8'h12, 8'h15, 8'h16, 8'h95};
+    initial forever begin
+        #100_000_000;
+        if (rtc_time[43:40] != 4'd9) rtc_time[43:40] = rtc_time[43:40] + 4'd1;
+        else rtc_time[47:40] = (rtc_time[47:44] == 4'd5)
+                             ? 8'h00 : {rtc_time[47:44] + 4'd1, 4'd0};
+    end
+    wire        rtc_wlevel = ~io_wr_n & (cpu_address[15:0] == 16'h0020);
+    logic       rtc_wlevel_q = 1'b0, rtc_wr_stb = 1'b0;
+    logic [7:0] rtc_wr_data = 8'h00;
+    wire        rtc_cdat;
+    always_ff @(posedge clk_chipset) begin
+        rtc_wlevel_q <= rtc_wlevel;
+        rtc_wr_stb   <= rtc_wlevel_q & ~rtc_wlevel;
+        if (rtc_wlevel) rtc_wr_data <= cpu_data_bus;
+    end
+    pc98_upd4990 u_rtc (.clk(clk_chipset), .rst(reset), .wr_stb(rtc_wr_stb),
+        .wr_data(rtc_wr_data), .time_in(rtc_time), .cdat(rtc_cdat));
+
     logic [7:0] sysport_c = 8'hF9;
     logic       sysp_prev_wr_n = 1'b1;
     logic [7:0] sysp_wr_data = 8'h00;
@@ -1335,7 +1357,7 @@ module tb_pc98_boot;
     // protected-mode block, which is the truth about this CPU rather than a
     // way around the symptom. The BIOS never looks at bit 1 -- it tests bits
     // 0, 3, 4, 5 and 6 of the same port -- so nothing else changes.
-                            : sysport_33_sel ? 8'h00
+                            : sysport_33_sel ? {7'd0, rtc_cdat}
 `ifdef PM286
                             // the 286 class: bit 1 clear (core_top PM286),
                             // the rest np21w's prt_i42 (Peripherals.sv): 94h

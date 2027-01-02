@@ -203,11 +203,11 @@ static void put16(std::vector<uint8_t> &v, uint32_t at, uint32_t x)
 
 // Sector payloads: byte j of LBA n is (n * 7 + j) & 0xFF, so an off-by-
 // header or off-by-one read shows.
-static void fill(std::vector<uint8_t> &v, uint32_t base, uint32_t sectors)
+static void fill(std::vector<uint8_t> &v, uint32_t base, uint32_t sectors, uint32_t bs = 512)
 {
     for (uint32_t n = 0; n < sectors; n++)
-        for (uint32_t j = 0; j < 512; j++)
-            v[base + n * 512 + j] = (uint8_t) (n * 7 + j);
+        for (uint32_t j = 0; j < bs; j++)
+            v[base + n * bs + j] = (uint8_t) (n * 7 + j);
 }
 
 static void mount(const std::vector<uint8_t> &img)
@@ -217,12 +217,13 @@ static void mount(const std::vector<uint8_t> &img)
     scsi_mount((uint32_t) img.size());
 }
 
-struct Want { uint32_t base, c, h, s, sectors; };
+struct Want { uint32_t base, c, h, s, sectors, bs = 512; };
 
 static void expect_geometry(const char *what, Want w)
 {
-    printf("%-28s base=%u C=%u H=%u S=%u sectors=%u\n", what,
-           scsi_base, scsi_cyls, scsi_heads, scsi_spt, scsi_sectors);
+    const uint32_t bs = w.bs;
+    printf("%-28s base=%u C=%u H=%u S=%u sectors=%u of %u\n", what,
+           scsi_base, scsi_cyls, scsi_heads, scsi_spt, scsi_sectors, 1u << scsi_shift);
     CHECK(scsi_sectors == w.sectors, "%s: sectors %u != %u", what, scsi_sectors, w.sectors);
     if (!w.sectors) { CHECK(mock::media == 0, "%s: media lamp set", what); return; }
     CHECK(scsi_base == w.base, "%s: base %u != %u", what, scsi_base, w.base);
@@ -236,6 +237,8 @@ static void expect_geometry(const char *what, Want w)
     CHECK(guest_cmd(cap, 10) == 0, "%s: READ CAPACITY", what);
     uint32_t last = ((uint32_t) rd(0) << 24) | (rd(1) << 16) | (rd(2) << 8) | rd(3);
     CHECK(last == w.sectors - 1, "%s: last lba %u", what, last);
+    CHECK(((rd(4) << 24) | (rd(5) << 16) | (rd(6) << 8) | rd(7)) == bs, "%s: block length", what);
+    CHECK(scsi_mounted_sectors() == (uint64_t) w.sectors * bs / 512, "%s: OSD size", what);
 
     // MODE SENSE(6), DBD, page 4 then page 3 -- what the ROM's disk_init reads
     uint8_t ms4[6] = {0x1A, 0x08, 0x04, 0, 36, 0};
@@ -246,24 +249,25 @@ static void expect_geometry(const char *what, Want w)
     uint8_t ms3[6] = {0x1A, 0x08, 0x03, 0, 36, 0};
     CHECK(guest_cmd(ms3, 6) == 0, "%s: MODE SENSE p3", what);
     CHECK(rd(4) == 0x03 && ((rd(14) << 8) | rd(15)) == w.s
-          && ((rd(16) << 8) | rd(17)) == 512, "%s: p3 spt %u", what, (rd(14) << 8) | rd(15));
+          && ((rd(16) << 8) | rd(17)) == bs, "%s: p3 spt %u", what, (rd(14) << 8) | rd(15));
     // without DBD: an 8-byte descriptor first, then page 4
     uint8_t ms4d[6] = {0x1A, 0x00, 0x04, 0, 36, 0};
-    CHECK(guest_cmd(ms4d, 6) == 0 && rd(3) == 8 && rd(12) == 0x04 && rd(17) == w.h,
+    CHECK(guest_cmd(ms4d, 6) == 0 && rd(3) == 8 && ((rd(9) << 16) | (rd(10) << 8) | rd(11)) == bs && rd(12) == 0x04 && rd(17) == w.h,
           "%s: MODE SENSE p4 with descriptor", what);
     // allocation length truncates, status still GOOD
     uint8_t ms3f[6] = {0x1A, 0x08, 0x3F, 0, 255, 0};
     CHECK(guest_cmd(ms3f, 6) == 0 && rd(0) == 3 + 48 && rd(4) == 0x03 && rd(28) == 0x04,
           "%s: MODE SENSE 3F", what);
 
-    // READ10 of the last two sectors: payload from base + lba * 512
-    uint32_t lba = w.sectors - 2;
+    // READ10 of the last sectors, three of them so that 256-byte blocks end in
+    // half a 512-byte piece: payload from base + lba * bs
+    uint32_t lba = w.sectors - 3;
     uint8_t r10[10] = {0x28, 0, (uint8_t) (lba >> 24), (uint8_t) (lba >> 16),
-                       (uint8_t) (lba >> 8), (uint8_t) lba, 0, 0, 2, 0};
+                       (uint8_t) (lba >> 8), (uint8_t) lba, 0, 0, 3, 0};
     CHECK(guest_cmd(r10, 10) == 0, "%s: READ10", what);
     int bad = 0;
-    for (uint32_t j = 0; j < 1024; j++)
-        bad += mock::dbuf[j] != mock::image[w.base + lba * 512 + j];
+    for (uint32_t j = 0; j < 3 * bs; j++)
+        bad += mock::dbuf[j] != mock::image[w.base + lba * bs + j];
     CHECK(!bad, "%s: READ10 payload, %d bytes differ", what, bad);
     // ... and one past the end is ILLEGAL REQUEST
     uint32_t end = w.sectors;
@@ -273,15 +277,23 @@ static void expect_geometry(const char *what, Want w)
     uint8_t rs[6] = {0x03, 0, 0, 0, 18, 0};
     CHECK(guest_cmd(rs, 6) == 0 && rd(2) == 5, "%s: sense key %u", what, rd(2));
 
-    // WRITE10 lands at base + lba * 512 and nowhere else
+    // a full 8 KB buffer is the most one command takes
+    uint8_t rmax[10] = {0x28, 0, 0, 0, 0, 1, 0, 0, (uint8_t) (8192 / bs), 0};
+    CHECK(guest_cmd(rmax, 10) == 0 && !memcmp(mock::dbuf, &mock::image[w.base + bs], 8192),
+          "%s: READ10 of 8 KB", what);
+    rmax[8]++;
+    CHECK(guest_cmd(rmax, 10) == 2, "%s: READ10 over 8 KB", what);
+    CHECK(guest_cmd(rs, 6) == 0, "%s: sense", what);
+
+    // WRITE10 lands at base + lba * bs and nowhere else
     std::vector<uint8_t> before = mock::image;
-    for (uint32_t j = 0; j < 512; j++) mock::dbuf[j] = (uint8_t) (0xA5 ^ j);
+    for (uint32_t j = 0; j < bs; j++) mock::dbuf[j] = (uint8_t) (0xA5 ^ j);
     uint8_t w10[10] = {0x2A, 0, 0, 0, 0, 1, 0, 0, 1, 0};
     CHECK(guest_cmd(w10, 10) == 0, "%s: WRITE10", what);
     bad = 0;
     for (size_t j = 0; j < before.size(); j++) {
-        bool in = j >= w.base + 512 && j < w.base + 1024;
-        uint8_t want = in ? (uint8_t) (0xA5 ^ (j - w.base - 512)) : before[j];
+        bool in = j >= w.base + bs && j < w.base + 2 * bs;
+        uint8_t want = in ? (uint8_t) (0xA5 ^ (j - w.base - bs)) : before[j];
         bad += mock::image[j] != want;
     }
     CHECK(!bad, "%s: WRITE10 footprint, %d bytes wrong", what, bad);
@@ -338,14 +350,26 @@ static int selftest()
         mount(v);
         expect_geometry("VHD 40/8/25", {220, c, h, s, n});
     }
-    // 256-byte-sector HDI (SASI-made): this board cannot serve it
-    {
+    // 256-byte sectors (an HDI made for a SASI disk), and 1 KB
+    for (uint32_t bs : {256u, 1024u}) {
         uint32_t c = 153, h = 4, s = 33, n = c * h * s;
-        std::vector<uint8_t> v(4096 + n * 256);
-        put32(v, 0x08, 4096); put32(v, 0x0C, n * 256); put32(v, 0x10, 256);
+        std::vector<uint8_t> v(4096 + n * bs);
+        put32(v, 0x08, 4096); put32(v, 0x0C, n * bs); put32(v, 0x10, bs);
         put32(v, 0x14, s); put32(v, 0x18, h); put32(v, 0x1C, c);
+        fill(v, 4096, n, bs);
         mount(v);
-        expect_refused("HDI 256-byte sectors");
+        expect_geometry(bs == 256 ? "HDI 256-byte sectors" : "HDI 1024-byte sectors",
+                        {4096, c, h, s, n, bs});
+    }
+    // an NHD that declares 2048-byte sectors: nothing here serves those
+    {
+        uint32_t c = 10, h = 4, s = 17, n = c * h * s;
+        std::vector<uint8_t> v(512 + n * 2048);
+        memcpy(v.data(), "T98HDDIMAGE.R0", 15);
+        put32(v, 0x110, 512); put32(v, 0x114, c);
+        put16(v, 0x118, h); put16(v, 0x11A, s); put16(v, 0x11C, 2048);
+        mount(v);
+        expect_refused("NHD 2048-byte sectors");
     }
     // a flat image whose IPL starts with zeros but whose "header" does not
     // describe the file stays flat
@@ -429,8 +453,8 @@ int main(int argc, char **argv)
         if (fread(v.data(), 1, v.size(), f) != v.size()) { perror("read"); return 2; }
         fclose(f);
         mount(v);
-        printf("base=%u cyl=%u heads=%u spt=%u sectors=%u\n",
-               scsi_base, scsi_cyls, scsi_heads, scsi_spt, scsi_sectors);
+        printf("base=%u cyl=%u heads=%u spt=%u sectors=%u bsize=%u\n",
+               scsi_base, scsi_cyls, scsi_heads, scsi_spt, scsi_sectors, 1u << scsi_shift);
         return scsi_sectors ? 0 : 1;
     }
     if (argc == 2 && !strcmp(argv[1], "selftest"))

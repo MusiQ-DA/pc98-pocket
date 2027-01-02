@@ -16,8 +16,9 @@
 ; works against the mounted HDD image and completes with auxstatus bit 7
 ; plus a status byte -- TEST UNIT READY, REQUEST SENSE, FORMAT (a safe
 ; no-op there), READ/WRITE(6,10), INQUIRY, MODE SENSE, READ CAPACITY, and
-; friends. One command carries at most 16 x 512-byte sectors; this BIOS
-; chunks anything larger itself.
+; friends. One command carries at most 8 KB (16 x 512-byte sectors); this
+; BIOS chunks anything larger itself. The sector is the image's own, 256, 512
+; or 1024 bytes, as READ CAPACITY states it.
 ;
 ; Function coverage mirrors np21w bios/sxsibios.c for the SCSI classes:
 ;   fn1 verify    fn3 init      fn4 sense (x04 ready / x24 set / x44 query /
@@ -68,8 +69,8 @@
 ; its own FDDs for that number. SCSI unit 0 is device 0x0C -- np21w's
 ; scsibios.res boots there and nowhere else -- so the standard order is
 ; floppy first, hard disk after, and the Boot Device setting's "SCSI HD"
-; (A3FF2 = 0xC1) picks the disk alone. The IPL (two sectors at LBA 0, 1024
-; bytes) goes to 1FC0:0000 and is far-called on the POST stack with
+; (A3FF2 = 0xC1) picks the disk alone. The IPL (the first 1024 bytes, from
+; LBA 0) goes to 1FC0:0000 and is far-called on the POST stack with
 ; np21w's register set: AX = 00A0 (status 0, DA/UA), BX = 0400, CX = DX =
 ; BP = 0, ES = 1FC0, DISK_BOOT [0x584] = A0. An IPL that RETFs falls back
 ; into the sweep and on to BASIC.
@@ -112,6 +113,7 @@ post3:  jmp post_boot           ; pass 4: the boot sweep, AL = device number
 %define SCSIINF  0x0460        ; NEC per-unit scsiinf table, 8 x 4 bytes
 %define GEO      0x05A0        ; unit 0: spt, heads, cylinders (word) (get_lba)
 %define GEOEQUIP 0x05A4        ; bit0: unit 0 present
+%define GEOCLS   0x05A5        ; sector size class: 256 << n bytes, n = 0..2
 %define TOTALS   0x05A6        ; dword: capacity in sectors, the LBA bound
 %define EQUIPS   0x0482        ; DISK_EQUIPS: bit n = SCSI unit n fitted
 %define BOOTDEV  0x0C          ; the boot sweep's number for SCSI unit 0
@@ -262,11 +264,12 @@ sense_read:                             ; AH=0x84: geometry -> CX/DX, BX=size
         jmp  done
 
 ; ---- fn A: setsec -------------------------------------------------------
-; np21w: succeeds only when BH&3 selects our 512-byte sector.
+; np21w: succeeds only when 128 << (BH&3) is the disk's sector.
 fn_setsec:
         mov  al, [bp+3]                 ; caller's BH
         and  al, 0x03
-        cmp  al, 0x02
+        dec  al
+        cmp  al, [GEOCLS]
         jne  .bad
         xor  ah, ah
         jmp  done
@@ -347,21 +350,21 @@ xfer:
 .lp:    mov  ax, [bp-10]
         or   ax, ax
         jz   .tail
-        cmp  ax, 16                     ; the board's buffer: 16 sectors
+        mov  dx, 32                     ; the board's buffer: 8 KB
+        mov  cl, [GEOCLS]
+        shr  dx, cl
+        cmp  ax, dx
         jbe  .n
-        mov  ax, 16
+        mov  ax, dx
 .n:     mov  [bp-14], ax
         sub  [bp-10], ax
-        mov  ch, al                     ; CX = n * 512 bytes of payload
-        xor  cl, cl
-        add  cx, cx
+        call chunk_bytes
         cmp  word [bp-18], 2            ; write: stream to the board first
         jne  .issue
         call buf_out
 .issue: call issue_xfer                 ; CDB + command; lba advances
         jc   done
-        mov  cx, [bp-14]                ; the mailbox poll ate CX: rebuild
-        shl  cx, 9                      ; n blocks * 512 payload bytes
+        call chunk_bytes                ; the mailbox poll ate CX: rebuild
         cmp  word [bp-18], 0            ; read: pull the payload
         jne  .v
         call pull_in
@@ -468,7 +471,7 @@ emit_rw10:
         out  dx, al                     ; cdb[5] lba 0-7
         xor  al, al
         out  dx, al                     ; cdb[6] reserved
-        out  dx, al                     ; cdb[7] blocks hi (never >16)
+        out  dx, al                     ; cdb[7] blocks hi (never >32)
         mov  al, cl
         out  dx, al                     ; cdb[8] blocks lo
         xor  al, al
@@ -672,19 +675,31 @@ get_lba:
 ; set_counts -- AX byte count -> [bp-10] whole sectors, [bp-12] tail bytes.
 ; Zero means the whole 64 KB, np21w's convention.
 set_counts:
+        mov  cl, [GEOCLS]
         or   ax, ax
         jnz  .n
-        mov  word [bp-10], 128          ; 65536 bytes
-        mov  word [bp-12], 0
-        ret
-.n:     mov  cx, ax
-        mov  al, ah
-        xor  ah, ah
-        shr  ax, 1                      ; bytes >> 9
-        mov  [bp-10], ax
-        mov  ax, cx
-        and  ax, 0x01FF
+        mov  word [bp-10], 256          ; 65536 bytes
+        shr  word [bp-10], cl
         mov  [bp-12], ax
+        ret
+.n:     add  cl, 8
+        mov  bx, ax
+        shr  bx, cl
+        mov  [bp-10], bx
+        shl  bx, cl
+        sub  ax, bx
+        mov  [bp-12], ax
+        ret
+
+; chunk_bytes -- CX = the payload of the [bp-14] sectors in this command.
+chunk_bytes:
+        push bx
+        mov  bx, [bp-14]
+        mov  cl, [GEOCLS]
+        add  cl, 8
+        shl  bx, cl
+        mov  cx, bx
+        pop  bx
         ret
 
 ; ============================ init & boot =================================
@@ -729,8 +744,11 @@ disk_init:
         mov  cl, al                     ; BX:CX = last lba
         in   al, dx
         in   al, dx
-        in   al, dx
-        in   al, dx                     ; drain the block-size word
+        in   al, dx                     ; block length bits 8-15: 1, 2 or 4
+        mov  ah, al
+        in   al, dx                     ; (bits 0-7 are zero)
+        shr  ah, 1
+        mov  [GEOCLS], ah
         add  cx, 1
         adc  bx, 0                      ; BX:CX = total sectors
         mov  [TOTALS], cx
@@ -800,7 +818,10 @@ disk_init:
         mov  [SCSIINF+1], al
         mov  ax, cx
         and  ax, 0x0FFF
-        or   ax, 0x9000                 ; hwsec=1 | 512-byte class
+        or   ah, 0x80                   ; hwsec=1
+        mov  dl, [GEOCLS]
+        shl  dl, 4
+        or   ah, dl                     ; the sector size class
         test ch, 0xF0
         jz   .ne
         or   ax, 0x4000                 ; extended cylinders
@@ -924,13 +945,16 @@ post_boot:                              ; entry 0x15, AL = sweep device
         call disk_init
         cmp  byte [GEOEQUIP], 0
         je   .out                       ; nothing mounted: leave it to BASIC
-        ; the IPL: two sectors at LBA 0 -> 1FC0:0000
+        ; the IPL: 1024 bytes at LBA 0 -> 1FC0:0000
         mov  ax, 0x1FC0
         mov  es, ax
         xor  di, di
         xor  si, si
         xor  bx, bx
-        mov  cl, 2
+        mov  ax, 4                      ; 1024 bytes in the disk's sectors
+        mov  cl, [GEOCLS]
+        shr  ax, cl
+        mov  cl, al
         mov  ax, 0x28                   ; READ10
         call emit_rw10
         mov  bx, WAIT_LONG
